@@ -1,0 +1,363 @@
+(ns kotobase.adl-signalling
+  "Versioned IPLD Advanced Data Layout (ADL) signalling and fail-closed
+  negotiation contract for Kotobase.
+
+  Closes ADR-2609060000 Rollout #1 (Versioned ADL Signalling) and aligns with
+  kotoba/oac/v1 and KOTOBA-984 measured IPLD layout boundaries.
+
+  Design discipline:
+  - Undeclared required dimensions are unanswered questions, never silent
+    defaults (following ADR-2609060000 / ref-profiles).
+  - Every refusal throws ex-info carrying an explicit keyword under
+    `:kotobase.adl/reason` (and `:type`).
+  - Range operations (`:seek`, `:prefix`, `:range`) over `:opaque-unordered`
+    keys are refused fail-closed with
+    `:kotobase.storage/opaque-unordered-range-refused`.
+  - Pure portable Clojure/Kotoba with zero external/private dependencies."
+  (:require [clojure.string :as str]))
+
+(def schema-version
+  "Canonical Ontology-as-Code schema identifier bound to ADL descriptors."
+  "kotoba/oac/v1")
+
+(def supported-adl-versions
+  "Closed set of supported ADL descriptor protocol versions."
+  #{1})
+
+(def supported-formats
+  "Closed set of negotiated IPLD ADL codecs and layouts."
+  #{:kotoba.layout.ordered-index/v1
+    :kotoba.layout.column-dag/v1
+    :kotoba.layout.paged-csr/v1
+    :kotoba.layout.row-dag/v1
+    :ipld.fbl/v1})
+
+(def supported-root-modes
+  "Supported root materialization modes matching KOTOBA-984 layouts."
+  #{:single-root :sharded-root})
+
+(def supported-comparators
+  "Explicit key comparator contracts. `:opaque-unordered` refuses ordered scans."
+  #{:lexicographic-utf8
+    :canonical-edn
+    :numeric-le
+    :numeric-be
+    :fixed-byte-order
+    :opaque-unordered})
+
+(def supported-key-visibilities
+  "Explicit key visibility profiles aligned with kotoba/oac/v1."
+  #{:ordered-plaintext :opaque-unordered})
+
+(def supported-bounds
+  "Range bound conventions. `:half-open` ([lo, hi)) is canonical per ADR-2609060000."
+  #{:half-open :inclusive-upper})
+
+(def supported-compressions
+  "Supported per-page compression codecs."
+  #{:none :zstd})
+
+(def supported-hash-algs
+  "Supported multihash algorithms (CARv2 0x0401 SHA-256 0x12 and BLAKE3 0x1e)."
+  #{:sha2-256 :blake3})
+
+(def page-size-budgets
+  "Inclusive [min max] page-size budgets per ADL layout format."
+  {:kotoba.layout.ordered-index/v1 {:min 16 :max 4096}
+   :kotoba.layout.column-dag/v1    {:min 16 :max 4096}
+   :kotoba.layout.paged-csr/v1     {:min 16 :max 8192}
+   :kotoba.layout.row-dag/v1       {:min 16 :max 4096}
+   :ipld.fbl/v1                    {:min 64 :max 1048576}})
+
+(def max-resource-budget-ceilings
+  "Hard upper ceilings for optional replay/traversal resource budgets."
+  {:max-blocks  1000000
+   :max-bytes   1073741824
+   :max-depth   128
+   :max-records 10000000})
+
+(def range-operations
+  "Ordered scan operations forbidden over `:opaque-unordered` substrates."
+  #{:seek :prefix :range})
+
+(def format-operations
+  "Allowed logical operations per ADL format."
+  {:kotoba.layout.ordered-index/v1 #{:point-get :seek :prefix :range}
+   :kotoba.layout.column-dag/v1    #{:point-get :scan-column :range}
+   :kotoba.layout.paged-csr/v1     #{:point-get :traverse-csr}
+   :kotoba.layout.row-dag/v1       #{:point-get}
+   :ipld.fbl/v1                    #{:read-bytes}})
+
+(def required-descriptor-keys
+  "Mandatory fields of a canonical versioned ADL descriptor."
+  #{:format :schema :adl-version :page-size :root-mode
+    :comparator :compression :hash-alg})
+
+(def optional-descriptor-keys
+  "Optional metadata fields admitted on a canonical ADL descriptor."
+  #{:bounds :key-visibility :budget :adls})
+
+(defn- reject!
+  [reason message data]
+  (throw (ex-info message
+                  (assoc data
+                         :type reason
+                         :kotobase.adl/reason reason))))
+
+(defn- pos-int-value? [x]
+  (and (integer? x) (pos? x)))
+
+(defn- validate-budget-map! [budget]
+  (when-not (and (map? budget) (seq budget))
+    (reject! :kotobase.adl/invalid-budget
+             "ADL resource budget must be a non-empty map"
+             {:budget budget}))
+  (doseq [[k v] budget]
+    (let [ceiling (get max-resource-budget-ceilings k)]
+      (when-not ceiling
+        (reject! :kotobase.adl/invalid-budget
+                 (str "Unknown ADL resource budget key: " k)
+                 {:key k :allowed (set (keys max-resource-budget-ceilings))}))
+      (when-not (and (pos-int-value? v) (<= v ceiling))
+        (reject! :kotobase.adl/invalid-budget
+                 (str "ADL resource budget out of bounds for " k)
+                 {:key k :value v :ceiling ceiling})))))
+
+(defn validate-descriptor
+  "Validate a versioned ADL descriptor map fail-closed.
+
+  Returns a normalized descriptor map with `:bounds` defaulting only when
+  explicitly absent to `:half-open` (canonical ADR-2609060000 bound) and
+  `:key-visibility` aligned with `:comparator`.
+
+  Throws ex-info with exact reason keywords:
+  - `:kotobase.adl/unsupported-version`
+  - `:kotobase.adl/unknown-format`
+  - `:kotobase.adl/invalid-comparator`
+  - `:kotobase.adl/invalid-budget`
+  - `:kotobase.adl/unsupported-schema`
+  - `:kotobase.adl/invalid-compression`
+  - `:kotobase.adl/invalid-hash-alg`"
+  [desc]
+  (when-not (map? desc)
+    (reject! :kotobase.adl/invalid-descriptor
+             "ADL descriptor must be a map"
+             {:descriptor desc}))
+  ;; 1. ADL version check first so unknown protocol versions fail cleanly
+  (let [ver (:adl-version desc)]
+    (when-not (contains? supported-adl-versions ver)
+      (reject! :kotobase.adl/unsupported-version
+               (str "Unsupported ADL version: " (pr-str ver))
+               {:adl-version ver :supported supported-adl-versions})))
+  ;; 2. Format check
+  (let [fmt (:format desc)]
+    (when-not (contains? supported-formats fmt)
+      (reject! :kotobase.adl/unknown-format
+               (str "Unknown ADL format: " (pr-str fmt))
+               {:format fmt :supported supported-formats})))
+  ;; 3. Schema version check
+  (let [sch (:schema desc)]
+    (when-not (= schema-version sch)
+      (reject! :kotobase.adl/unsupported-schema
+               (str "Unsupported ADL schema: " (pr-str sch))
+               {:schema sch :expected schema-version})))
+  ;; 4. Comparator & key-visibility check
+  (let [cmp (:comparator desc)
+        vis (:key-visibility desc)]
+    (when-not (contains? supported-comparators cmp)
+      (reject! :kotobase.adl/invalid-comparator
+               (str "Missing or invalid ADL comparator: " (pr-str cmp))
+               {:comparator cmp :supported supported-comparators}))
+    (when (some? vis)
+      (when-not (contains? supported-key-visibilities vis)
+        (reject! :kotobase.adl/invalid-comparator
+                 (str "Invalid ADL key-visibility: " (pr-str vis))
+                 {:key-visibility vis :supported supported-key-visibilities}))
+      (when (and (= :opaque-unordered vis) (not= :opaque-unordered cmp))
+        (reject! :kotobase.adl/invalid-comparator
+                 "Cannot pair :opaque-unordered key-visibility with ordered comparator"
+                 {:comparator cmp :key-visibility vis}))
+      (when (and (= :opaque-unordered cmp) (not= :opaque-unordered vis))
+        (reject! :kotobase.adl/invalid-comparator
+                 "Cannot pair :opaque-unordered comparator with :ordered-plaintext key-visibility"
+                 {:comparator cmp :key-visibility vis}))))
+  ;; 5. Root mode & page-size budget check
+  (let [fmt (:format desc)
+        root-mode (:root-mode desc)
+        page-size (:page-size desc)
+        {:keys [min max]} (get page-size-budgets fmt)]
+    (when-not (contains? supported-root-modes root-mode)
+      (reject! :kotobase.adl/invalid-budget
+               (str "Invalid ADL root-mode: " (pr-str root-mode))
+               {:root-mode root-mode :supported supported-root-modes}))
+    (when-not (and (pos-int-value? page-size) (<= min page-size max))
+      (reject! :kotobase.adl/invalid-budget
+               (str "ADL page-size outside supported budget for " fmt)
+               {:format fmt :page-size page-size :min min :max max}))
+    (when (contains? desc :budget)
+      (validate-budget-map! (:budget desc))))
+  ;; 6. Compression & hash algorithm checks
+  (let [comp-alg (:compression desc)
+        hash-alg (:hash-alg desc)
+        bounds (:bounds desc)]
+    (when-not (contains? supported-compressions comp-alg)
+      (reject! :kotobase.adl/invalid-compression
+               (str "Unsupported ADL compression: " (pr-str comp-alg))
+               {:compression comp-alg :supported supported-compressions}))
+    (when-not (contains? supported-hash-algs hash-alg)
+      (reject! :kotobase.adl/invalid-hash-alg
+               (str "Unsupported ADL hash algorithm: " (pr-str hash-alg))
+               {:hash-alg hash-alg :supported supported-hash-algs}))
+    (when (and (some? bounds) (not (contains? supported-bounds bounds)))
+      (reject! :kotobase.adl/invalid-comparator
+               (str "Unsupported ADL range bounds: " (pr-str bounds))
+               {:bounds bounds :supported supported-bounds})))
+  ;; 7. Reject unknown extra keys so signalling stays closed and auditable
+  (let [allowed (into required-descriptor-keys optional-descriptor-keys)
+        unknown (seq (remove allowed (keys desc)))]
+    (when unknown
+      (reject! :kotobase.adl/unknown-fields
+               (str "Unknown ADL descriptor fields: " (pr-str (vec unknown)))
+               {:unknown-fields (set unknown)})))
+  (let [cmp (:comparator desc)
+        derived-vis (or (:key-visibility desc)
+                        (if (= :opaque-unordered cmp)
+                          :opaque-unordered
+                          :ordered-plaintext))]
+    (assoc desc
+           :bounds (or (:bounds desc) :half-open)
+           :key-visibility derived-vis)))
+
+(defn descriptor
+  "Construct and fail-closed validate a canonical versioned ADL descriptor."
+  [m]
+  (validate-descriptor m))
+
+(defn opaque-unordered?
+  "True iff the validated descriptor uses `:opaque-unordered` keys."
+  [desc]
+  (let [d (validate-descriptor desc)]
+    (or (= :opaque-unordered (:comparator d))
+        (= :opaque-unordered (:key-visibility d)))))
+
+(defn assert-operation-allowed!
+  "Verify that logical operation OP is permitted on ADL descriptor DESC.
+
+  Refuses `:seek`, `:prefix`, and `:range` over `:opaque-unordered` with
+  `:kotobase.storage/opaque-unordered-range-refused`.
+  Refuses format-incompatible operations with `:kotobase.adl/unsupported-operation`."
+  [desc op]
+  (let [d (validate-descriptor desc)
+        fmt (:format d)
+        allowed-ops (get format-operations fmt)]
+    (when (and (contains? range-operations op)
+               (or (= :opaque-unordered (:comparator d))
+                   (= :opaque-unordered (:key-visibility d))))
+      (reject! :kotobase.storage/opaque-unordered-range-refused
+               (str "Ordered range operation " op " refused over :opaque-unordered substrate")
+               {:operation op
+                :format fmt
+                :comparator (:comparator d)
+                :key-visibility (:key-visibility d)}))
+    (when-not (contains? allowed-ops op)
+      (reject! :kotobase.adl/unsupported-operation
+               (str "Operation " op " is not supported by ADL format " fmt)
+               {:operation op :format fmt :supported-operations allowed-ops}))
+    {:allowed? true
+     :operation op
+     :descriptor d}))
+
+(defn- capability-matches?
+  [client-caps desc]
+  (let [vers (or (:adl-versions client-caps) supported-adl-versions)
+        fmts (or (:formats client-caps) supported-formats)
+        cmps (or (:comparators client-caps) supported-comparators)
+        algs (or (:hash-algs client-caps) supported-hash-algs)
+        comps (or (:compressions client-caps) supported-compressions)]
+    (and (contains? vers (:adl-version desc))
+         (contains? fmts (:format desc))
+         (contains? cmps (:comparator desc))
+         (contains? algs (:hash-alg desc))
+         (contains? comps (:compression desc)))))
+
+(defn negotiate
+  "Negotiate a mutually supported ADL descriptor between CLIENT-CAPS and one or
+  more offered DESCRIPTOR(s).
+
+  Every offered descriptor is validated fail-closed before matching.
+  When a single descriptor map is supplied, validates it and verifies the client
+  supports its version, format, comparator, hash-alg, and compression.
+  When a sequential collection of candidate descriptors is supplied, selects the
+  first valid candidate accepted by CLIENT-CAPS."
+  [client-caps offered]
+  (when-not (map? client-caps)
+    (reject! :kotobase.adl/invalid-capabilities
+             "Client capabilities must be a map"
+             {:client-caps client-caps}))
+  (let [candidates (if (map? offered) [offered] (vec offered))]
+    (when (empty? candidates)
+      (reject! :kotobase.adl/negotiation-failed
+               "No ADL descriptors offered for negotiation"
+               {:client-caps client-caps}))
+    (let [validated (mapv validate-descriptor candidates)
+          matched (first (filter #(capability-matches? client-caps %) validated))]
+      (when-not matched
+        (let [first-desc (first validated)
+              vers (:adl-versions client-caps)
+              fmts (:formats client-caps)]
+          (cond
+            (and (= 1 (count validated))
+                 (some? vers)
+                 (not (contains? vers (:adl-version first-desc))))
+            (reject! :kotobase.adl/unsupported-version
+                     (str "Client does not support ADL version " (:adl-version first-desc))
+                     {:adl-version (:adl-version first-desc)
+                      :client-supported vers})
+
+            (and (= 1 (count validated))
+                 (some? fmts)
+                 (not (contains? fmts (:format first-desc))))
+            (reject! :kotobase.adl/unknown-format
+                     (str "Client does not support ADL format " (:format first-desc))
+                     {:format (:format first-desc)
+                      :client-supported fmts})
+
+            :else
+            (reject! :kotobase.adl/negotiation-failed
+                     "No mutually supported ADL descriptor found"
+                     {:client-caps client-caps
+                      :offered-formats (mapv :format validated)}))))
+      {:negotiated? true
+       :descriptor matched})))
+
+(defn- canonical-order [a b]
+  (compare (pr-str a) (pr-str b)))
+
+(defn- canonicalize [v]
+  (cond
+    (map? v) (into (sorted-map-by canonical-order)
+                   (map (fn [[k val]] [(canonicalize k) (canonicalize val)]))
+                   v)
+    (set? v) (into (sorted-set-by canonical-order) (map canonicalize) v)
+    (vector? v) (mapv canonicalize v)
+    :else v))
+
+(defn canonical-descriptor-edn
+  "Deterministic sorted-key canonical EDN string for a validated ADL descriptor.
+  Suitable for cache identity binding and signature/CID computation."
+  [desc]
+  (pr-str (canonicalize (validate-descriptor desc))))
+
+(defn format-summary
+  "Human-readable summary line for diagnostics and cache keys."
+  [desc]
+  (let [d (validate-descriptor desc)]
+    (str/join "|"
+              [(name (:format d))
+               (str "v" (:adl-version d))
+               (:schema d)
+               (name (:root-mode d))
+               (str "ps=" (:page-size d))
+               (name (:comparator d))
+               (name (:compression d))
+               (name (:hash-alg d))])))

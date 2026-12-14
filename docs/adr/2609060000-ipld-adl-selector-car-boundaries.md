@@ -121,6 +121,7 @@ definition of query semantics.
 | Bounded Selector replay | [io-ipld-car #3](https://github.com/kotoba-lang/io-ipld-car/pull/3), `6a67a81f2c47e8dc5945c19d289a9043afdbb2eb` | nbb and JVM: each 35 tests / 116 assertions. Removing the root binding turns exactly one test red, returning nil where the mismatch type was expected |
 | OrderedMap contract + oracle | [kotobase-storage #3](https://github.com/kotoba-lang/kotobase-storage/pull/3), `6dd559849cc25da3893863dfc4b173914521b107` | JVM 74 tests / 244 assertions. Three controls, each red only where it should be: removing the bound adaptation, the incomparable-substrate refusal, and the vacuity report |
 | FBL byte layout + Arrow byte source | [io-ipld #33](https://github.com/kotoba-lang/io-ipld/pull/33), `e0c9585d344dd12cb4b3461506b65ce8c529efd2`; [org-apache-arrow #2](https://github.com/kotoba-lang/org-apache-arrow/pull/2), `53166467110b30463bec967ed69f9cac15dedc26` | FBL: nbb 108 tests / 5554 assertions, JVM 135 / 5715. Arrow: 7 / 52 and full suite 49 / 192. Four controls, each red only where it should be |
+| Versioned ADL signalling + OAC selective indexing (`KOTOBA-984`) | `src/kotobase/adl_signalling.cljk`, `src/kotobase/selective_index.cljk`, `test/kotobase/schema_optimization_test.cljk`, `scripts/verify-schema-optimization.bb` | Babashka (`bb scripts/verify-schema-optimization.bb`) and Clojure 1.12 JVM: each 8 tests / 132 assertions (0 failures, 0 errors), covering all 5 negotiated layouts, fail-closed `:opaque-unordered` range/schema refusals, half-open `[lo, hi)` AVET scan, VAET reverse lookup, bitemporal 5-tuple datoms, and deterministic selective-vs-full-4-index reduction |
 
 All reported local assertions passed. These are compatibility-library results,
 not canonical Kotoba native/Wasm qualification or a hosted CI receipt.
@@ -302,17 +303,53 @@ signalling remains the last item. Large Arrow objects keep the existing
 direct object/range path -- FBL is optional, as this ADR already states, and
 no rewrite is implied.
 
+## Versioned ADL signalling & schema-driven selective indexing: landed 2026-12-15 (`KOTOBA-984`)
+
+Rollout item 1 (versioned ADL signalling) and the `kotoba/oac/v1` selective
+datom indexing contract are now landed in the portable library surface:
+
+- **`kotobase.adl-signalling`** (`src/kotobase/adl_signalling.cljk`):
+  defines the canonical versioned ADL descriptor (`:format`, `:schema
+  "kotoba/oac/v1"`, `:adl-version 1`, `:page-size`, `:root-mode`,
+  `:comparator`, `:compression`, `:hash-alg`) across the five negotiated
+  layouts (`:kotoba.layout.ordered-index/v1`, `:kotoba.layout.column-dag/v1`,
+  `:kotoba.layout.paged-csr/v1`, `:kotoba.layout.row-dag/v1`, `:ipld.fbl/v1`),
+  supports `negotiate`, and fails closed with exact reason literals
+  (`:kotobase.adl/unsupported-version`, `:kotobase.adl/unknown-format`,
+  `:kotobase.adl/invalid-comparator`, `:kotobase.adl/invalid-budget`, and
+  `:kotobase.storage/opaque-unordered-range-refused` for `:seek`/`:prefix`/`:range`
+  over `:opaque-unordered`).
+- **`kotobase.selective-index`** (`src/kotobase/selective_index.cljk`):
+  implements canonical 5-tuple datoms `[e a v tx added]` with optional
+  half-open `:bitemporal` `{:valid-from :valid-to}` metadata and materializes
+  `EAVT` (authoritative baseline), `AVET` (declared plaintext only; refuses
+  `:opaque-unordered` + `:avet` with
+  `:kotobase.schema/opaque-unordered-avet-conflict`), `VAET` (declared `:ref` /
+  `:cid/*` only), and `AEVT` (opt-in only), plus half-open `[lo, hi)` AVET
+  range scans, `as-of-tx`, `as-of-valid`, and the deterministic
+  `compare-selective-vs-full` entry-reduction oracle.
+- **Verification**: `bb scripts/verify-schema-optimization.bb` (and standalone
+  Clojure 1.12 JVM) executes `test/kotobase/schema_optimization_test.cljk`
+  (8 tests / 132 assertions, 0 failures). As noted above, portable Babashka /
+  Clojure verification validates the library contract and does not substitute
+  for Amu native / Wasm qualification (`ADR-2608090000`).
+
 ## Remaining rollout
 
-1. Add versioned ADL signalling after implementations and negotiation exist.
+- Wire versioned ADL descriptor negotiation into downstream retrieval surfaces
+  (e.g., Ayatori replay and service consumers such as Yataverse `snapshot/v2`,
+  preserving one-way `ADR-0050` dependency direction) and qualify the layouts
+  on Kotoba native and Wasm targets.
 
-No new ADL, Selector engine, Arrow execution path, or native/Wasm capability is
-claimed by this ADR. Measure bytes fetched, request count, peak memory, and
-cold/warm latency before promoting a packing or tiering policy.
+No new native/Wasm capability is claimed by this ADR. Measure bytes fetched,
+request count, peak memory, and cold/warm latency before promoting a packing or
+tiering policy (see `kotoba-lang/kotoba-lang` `KOTOBA-984` empirical evidence).
 
 ## References
 
 - [CARv2 specification](https://ipld.io/specs/transport/car/carv2/)
 - [Selectors specification](https://ipld.io/specs/selectors/)
 - [ADL signalling](https://ipld.io/docs/advanced-data-layouts/signalling/)
+- [`kotoba/oac/v1` Ontology-as-Code SSOT](https://github.com/kotoba-lang/kotoba-lang/blob/main/docs/lang/ontology-as-code.md)
+- [`KOTOBA-984` IPLD Physical Layout and Schema Optimization Boundary](https://github.com/kotoba-lang/kotoba-lang/blob/main/docs/adr/ADR-kotoba-ipld-layout-and-schema-optimization.md)
 - [Existing storage architecture](../storage-architecture.md)

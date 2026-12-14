@@ -1,0 +1,1041 @@
+(ns kotobase.commit-evolution
+  "Logical commit v1 preservation, `kotobase.logical-commit/v2` monotonic
+  additive schema evolution, CIDv1-only additive view roots, and deterministic
+  Datom merge (`kotobase.merge/v1`).
+
+  Closes ADR-2610101200 Open Gate (merges across monotonic additive schema
+  changes) and aligns with KOTOBA-984 / kotoba/oac/v1 additive view roots:
+  - Preserves `kotobase.logical-commit/v1` (0..1 parent) canonical encoding
+    and identity untouched.
+  - Enforces `kotobase.logical-commit/v2` invariants fail-closed:
+      * 2..16 strictly ascending printable-ASCII parents
+        (`:unsorted-parents`, `:fan-in-exceeded`, `:non-ascii-parent`)
+      * Causal height `:epoch = 1 + max(parent epochs)` (`:invalid-epoch`)
+      * Single shared genesis across union closure (`:unrelated-histories`)
+      * Closed `:merge-policy` = `\"kotobase.merge/v1\"`
+      * Monotonic additive `:schema-evolution-chain` verification
+        (`:incompatible-schema-evolution`)
+      * CIDv1-only optional additive view roots (`:column-root`, `:csr-root`,
+        `:oac-schema-cid`, `:carv2-hint`) rejecting CIDv0 (`:car/cidv0-rejected`)
+  - Deterministic Datom conflict resolution:
+      * Observed-remove tombstones + add-wins on concurrent retraction/assertion
+      * Causal `(epoch, commit-cid)` LWW for `:cardinality/one`
+      * Set-union for `:cardinality/many`."
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
+            [kotobase.selective-index :as sidx]))
+
+(def format-v1 "kotobase.logical-commit/v1")
+(def format-v2 "kotobase.logical-commit/v2")
+(def merge-policy-v1 "kotobase.merge/v1")
+
+(def max-fan-in 16)
+(def default-max-closure 100000)
+
+(def v1-required-keys
+  #{:format :database-id :parents :epoch :tx-root
+    :logical-checkpoint-root :schema-root
+    :model-contract-root :admission-policy-root})
+
+(def v2-required-keys
+  (conj v1-required-keys :merge-policy))
+
+(def additive-view-root-keys
+  #{:column-root :csr-root :oac-schema-cid :carv2-hint})
+
+(def v2-optional-keys
+  (into #{:schema-evolution-chain :tx-datoms :resolution-tx}
+        additive-view-root-keys))
+
+(defn- reject!
+  [reason message data]
+  (throw (ex-info message
+                  (assoc data
+                         :type reason
+                         :kotobase.commit-evolution/reason reason))))
+
+;; ---------------------------------------------------------------------------
+;; Pure portable canonical encoding, SHA-256, and CIDv1 validation/derivation
+;; ---------------------------------------------------------------------------
+
+(defn- canonical-order [a b]
+  (sidx/compare-vals a b))
+
+(defn canonicalize
+  "Recursively normalize maps and sets into deterministically sorted forms."
+  [v]
+  (cond
+    (map? v)    (into (sorted-map-by canonical-order)
+                      (map (fn [[k val]] [(canonicalize k) (canonicalize val)]))
+                      v)
+    (set? v)    (into (sorted-set-by canonical-order) (map canonicalize) v)
+    (vector? v) (mapv canonicalize v)
+    (seq? v)    (apply list (map canonicalize v))
+    :else       v))
+
+(defn canonical-edn
+  "Deterministic canonical EDN string for any Kotobase logical value."
+  [v]
+  (pr-str (canonicalize v)))
+
+(defn sha256-bytes
+  "Compute 32-byte SHA-256 digest of UTF-8 string S."
+  ^bytes [^String s]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (.digest md (.getBytes s "UTF-8"))))
+
+(defn sha256-hex
+  "64-char lowercase hex SHA-256 of UTF-8 string S."
+  [^String s]
+  (let [bs (sha256-bytes s)
+        sb (StringBuilder. 64)]
+    (dotimes [i (alength bs)]
+      (.append sb (format "%02x" (bit-and 0xff (aget bs i)))))
+    (.toString sb)))
+
+(def ^:private base32-alphabet "abcdefghijklmnopqrstuvwxyz234567")
+
+(defn- encode-base32-lower [^bytes bs]
+  (let [sb (StringBuilder.)
+        n (alength bs)]
+    (loop [i 0 buffer 0 bits 0]
+      (cond
+        (>= bits 5)
+        (let [shift (- bits 5)
+              idx (bit-and 0x1f (unsigned-bit-shift-right buffer shift))]
+          (.append sb (.charAt base32-alphabet idx))
+          (recur i (bit-and buffer (dec (bit-shift-left 1 shift))) shift))
+
+        (< i n)
+        (let [b (bit-and 0xff (aget bs i))]
+          (recur (inc i) (bit-or (bit-shift-left buffer 8) b) (+ bits 8)))
+
+        (pos? bits)
+        (let [idx (bit-and 0x1f (bit-shift-left buffer (- 5 bits)))]
+          (.append sb (.charAt base32-alphabet idx))
+          (.toString sb))
+
+        :else
+        (.toString sb)))))
+
+(defn compute-cidv1
+  "Compute a deterministic multibase base32-lower CIDv1 (`bafyrei...` for
+  dag-cbor `0x71`, `bafkrei...` for raw `0x55`) from canonical EDN of VALUE."
+  ([value] (compute-cidv1 :dag-cbor value))
+  ([codec value]
+   (let [codec-byte (case codec
+                      :dag-cbor 0x71
+                      :raw      0x55
+                      (reject! :invalid-codec
+                               (str "Unsupported CIDv1 codec: " (pr-str codec))
+                               {:codec codec}))
+         digest (sha256-bytes (if (string? value) value (canonical-edn value)))
+         out (byte-array (+ 4 (alength digest)))]
+     (aset-byte out 0 (byte 0x01))
+     (aset-byte out 1 (unchecked-byte codec-byte))
+     (aset-byte out 2 (byte 0x12))
+     (aset-byte out 3 (byte 0x20))
+     (System/arraycopy digest 0 out 4 (alength digest))
+     (str "b" (encode-base32-lower out)))))
+
+(defn printable-ascii-cid?
+  "True iff S is a non-empty string containing only printable non-whitespace
+  ASCII characters (code points 33..126)."
+  [s]
+  (and (string? s)
+       (pos? (count s))
+       (every? (fn [ch]
+                 (let [cp (int ch)]
+                   (and (>= cp 33) (<= cp 126))))
+               s)))
+
+(defn cidv0?
+  "True iff S has CIDv0 shape (base58btc 46-char string prefixed with `Qm`)."
+  [s]
+  (and (string? s)
+       (str/starts-with? s "Qm")
+       (= 46 (count s))
+       (boolean (re-matches #"[1-9A-HJ-NP-Za-km-z]{46}" s))))
+
+(defn validate-cidv1!
+  "Validate that S is a well-formed CIDv1 string.
+  Rejects CIDv0 explicitly with `:car/cidv0-rejected`."
+  [field s]
+  (when-not (printable-ascii-cid? s)
+    (reject! :invalid-cid
+             (str "CID for " field " must be a non-empty printable ASCII string")
+             {:field field :cid s}))
+  (when (cidv0? s)
+    (reject! :car/cidv0-rejected
+             (str "CIDv0 is forbidden for " field "; CIDv1 required")
+             {:field field :cid s}))
+  (let [valid-v1? (or (boolean (re-matches #"b[a-z2-7]{10,}" s))
+                      (boolean (re-matches #"z[1-9A-HJ-NP-Za-km-z]{10,}" s))
+                      (boolean (re-matches #"f[0-9a-f]{16,}" s)))]
+    (when-not valid-v1?
+      (reject! :invalid-cid
+               (str "Malformed CIDv1 for " field ": " (pr-str s))
+               {:field field :cid s})))
+  s)
+
+(defn canonical-parents
+  "Constructor helper: validate printable-ASCII parent CIDs, deduplicate, and
+  sort in strictly ascending ASCII order. Validators NEVER call this silently."
+  [parents]
+  (when-not (sequential? parents)
+    (reject! :invalid-parents "Parents must be a sequential collection" {:parents parents}))
+  (doseq [p parents]
+    (when-not (printable-ascii-cid? p)
+      (reject! :non-ascii-parent
+               (str "Parent CID must be printable ASCII: " (pr-str p))
+               {:parent p})))
+  (let [sorted (vec (sort (distinct parents)))]
+    (when (> (count sorted) max-fan-in)
+      (reject! :fan-in-exceeded
+               (str "Merge fan-in " (count sorted) " exceeds maximum " max-fan-in)
+               {:fan-in (count sorted) :max-fan-in max-fan-in}))
+    sorted))
+
+;; ---------------------------------------------------------------------------
+;; Commit canonicalization & v1/v2 structural validation
+;; ---------------------------------------------------------------------------
+
+(defn commit-envelope-map
+  "Extract the canonical identity map of a v1 or v2 commit (excluding transient
+  in-memory fields like `:tx-datoms` / `:resolution-tx`)."
+  [commit]
+  (let [fmt (:format commit)]
+    (cond
+      (= fmt format-v1)
+      (select-keys commit v1-required-keys)
+
+      (= fmt format-v2)
+      (let [base (select-keys commit v2-required-keys)
+            opt (select-keys commit (conj additive-view-root-keys :schema-evolution-chain))]
+        (merge base (into {} (filter (comp some? val) opt))))
+
+      :else
+      (reject! :unsupported-format
+               (str "Unsupported logical commit format: " (pr-str fmt))
+               {:format fmt}))))
+
+(defn canonical-commit-edn
+  "Canonical EDN string for a logical commit. Preserves v1 bytes unchanged."
+  [commit]
+  (canonical-edn (commit-envelope-map commit)))
+
+(defn commit-cid
+  "Compute the canonical CIDv1 of a logical commit."
+  [commit]
+  (compute-cidv1 :dag-cbor (canonical-commit-edn commit)))
+
+(defn validate-view-roots!
+  "Validate optional additive view-root CIDs on a v2 commit as CIDv1-only.
+  Rejects CIDv0 with `:car/cidv0-rejected`."
+  [commit]
+  (doseq [k additive-view-root-keys]
+    (when (contains? commit k)
+      (let [v (get commit k)]
+        (when (some? v)
+          (validate-cidv1! k v)))))
+  commit)
+
+(defn validate-commit-structure!
+  "Validate a single logical commit (v1 or v2) structurally fail-closed.
+  Does NOT silently re-sort parents."
+  [commit]
+  (when-not (map? commit)
+    (reject! :invalid-commit "Commit must be a map" {:commit commit}))
+  (let [fmt (:format commit)
+        parents (:parents commit)
+        epoch (:epoch commit)]
+    (when-not (or (= fmt format-v1) (= fmt format-v2))
+      (reject! :unsupported-format
+               (str "Unsupported logical commit format: " (pr-str fmt))
+               {:format fmt}))
+    ;; Check required keys
+    (let [req (if (= fmt format-v1) v1-required-keys v2-required-keys)
+          missing (seq (remove #(contains? commit %) req))]
+      (when missing
+        (reject! :missing-fields
+                 (str "Logical commit missing required fields: " (pr-str (vec missing)))
+                 {:format fmt :missing (set missing)})))
+    (when-not (and (string? (:database-id commit)) (seq (:database-id commit)))
+      (reject! :invalid-database-id "Commit :database-id must be a non-empty string"
+               {:database-id (:database-id commit)}))
+    (when-not (and (integer? epoch) (not (neg? epoch)))
+      (reject! :invalid-epoch "Commit :epoch must be a non-negative integer"
+               {:epoch epoch}))
+    (when-not (vector? parents)
+      (reject! :invalid-parents "Commit :parents must be a vector"
+               {:parents parents}))
+    ;; Printable ASCII check on every parent
+    (doseq [p parents]
+      (when-not (printable-ascii-cid? p)
+        (reject! :non-ascii-parent
+                 (str "Commit parent must be printable ASCII: " (pr-str p))
+                 {:parent p})))
+    (if (= fmt format-v1)
+      ;; v1 rules (unchanged)
+      (do
+        (when (> (count parents) 1)
+          (reject! :invalid-parent-count
+                   "kotobase.logical-commit/v1 allows at most 1 parent"
+                   {:format fmt :parent-count (count parents)}))
+        (when (and (empty? parents) (not= 0 epoch))
+          (reject! :invalid-epoch
+                   "Genesis commit must have :epoch 0"
+                   {:epoch epoch :parents parents}))
+        (when (and (= 1 (count parents)) (zero? epoch))
+          (reject! :invalid-epoch
+                   "Non-genesis commit cannot have :epoch 0"
+                   {:epoch epoch :parents parents}))
+        (when (some #(contains? commit %) additive-view-root-keys)
+          (reject! :v1-forbids-view-roots
+                   "Additive view roots belong to logical-commit/v2, not v1"
+                   {:format fmt})))
+      ;; v2 rules
+      (do
+        (when-not (= merge-policy-v1 (:merge-policy commit))
+          (reject! :unsupported-merge-policy
+                   (str "Unsupported merge policy: " (pr-str (:merge-policy commit)))
+                   {:merge-policy (:merge-policy commit) :expected merge-policy-v1}))
+        (when (< (count parents) 2)
+          (reject! :invalid-parent-count
+                   "kotobase.logical-commit/v2 requires 2..16 parents (use v1 for 0..1)"
+                   {:format fmt :parent-count (count parents)}))
+        (when (> (count parents) max-fan-in)
+          (reject! :fan-in-exceeded
+                   (str "kotobase.logical-commit/v2 fan-in " (count parents)
+                        " exceeds maximum " max-fan-in)
+                   {:parent-count (count parents) :max-fan-in max-fan-in}))
+        ;; Strictly ascending parent order (catches unsorted AND duplicates)
+        (doseq [[a b] (partition 2 1 parents)]
+          (when-not (neg? (compare a b))
+            (reject! :unsorted-parents
+                     "kotobase.logical-commit/v2 :parents must be strictly ascending without duplicates"
+                     {:parents parents :offending-pair [a b]})))
+        (when (zero? epoch)
+          (reject! :invalid-epoch
+                   "Merge commit :epoch must be > 0"
+                   {:epoch epoch}))
+        (validate-view-roots! commit)))
+    commit))
+
+;; ---------------------------------------------------------------------------
+;; Monotonic additive schema evolution (kotoba/oac/v1)
+;; ---------------------------------------------------------------------------
+
+(defn schema-cid
+  "Compute the canonical CIDv1 of a kotoba/oac/v1 schema document."
+  [schema-doc]
+  (compute-cidv1 :dag-cbor schema-doc))
+
+(defn- normalize-schema-doc [doc]
+  (when-not (map? doc)
+    (reject! :invalid-schema "Schema document must be a map" {:schema doc}))
+  (let [attrs (sidx/validate-schema! (or (:attributes doc) {}))
+        classes (or (:classes doc) {})]
+    (assoc doc :attributes attrs :classes classes)))
+
+(defn- check-attr-evolution-violations
+  [attr old-spec new-spec]
+  (let [v (transient [])]
+    (when (not= (:value-type old-spec) (:value-type new-spec))
+      (conj! v {:kind :value-type-changed
+                :attribute attr
+                :from (:value-type old-spec)
+                :to (:value-type new-spec)}))
+    (when (not= (:cardinality old-spec) (:cardinality new-spec))
+      (conj! v {:kind :cardinality-changed
+                :attribute attr
+                :from (:cardinality old-spec)
+                :to (:cardinality new-spec)}))
+    (when (not= (:key-visibility old-spec) (:key-visibility new-spec))
+      (conj! v {:kind :key-visibility-changed
+                :attribute attr
+                :from (:key-visibility old-spec)
+                :to (:key-visibility new-spec)}))
+    ;; :index-roles must be monotonic (superset of old roles)
+    (let [dropped-roles (set/difference (:index-roles old-spec) (:index-roles new-spec))]
+      (when (seq dropped-roles)
+        (conj! v {:kind :index-roles-removed
+                  :attribute attr
+                  :removed dropped-roles})))
+    ;; Optional constraint widening checks:
+    ;; :max-length may stay same, increase, or be removed (nil = unbounded); never shrink
+    (when-let [old-max (:max-length old-spec)]
+      (when-let [new-max (:max-length new-spec)]
+        (when (< new-max old-max)
+          (conj! v {:kind :max-length-narrowed
+                    :attribute attr :from old-max :to new-max}))))
+    ;; :allowed-values may stay same, gain values (superset), or be removed; never drop values
+    (when-let [old-vals (:allowed-values old-spec)]
+      (when-let [new-vals (:allowed-values new-spec)]
+        (let [dropped (set/difference (set old-vals) (set new-vals))]
+          (when (seq dropped)
+            (conj! v {:kind :allowed-values-narrowed
+                      :attribute attr :removed dropped})))))
+    (persistent! v)))
+
+(defn- check-class-evolution-violations
+  [cls old-cls new-cls]
+  (let [v (transient [])
+        old-req (set (:required old-cls))
+        new-req (set (:required new-cls))
+        old-opt (set (:optional old-cls))
+        new-opt (set (:optional new-cls))
+        old-all (set/union old-req old-opt)
+        new-all (set/union new-req new-opt)]
+    ;; Primary key must never change
+    (when (not= (:primary-key old-cls) (:primary-key new-cls))
+      (conj! v {:kind :primary-key-changed
+                :class cls
+                :from (:primary-key old-cls)
+                :to (:primary-key new-cls)}))
+    ;; Existing properties cannot be dropped
+    (let [dropped (set/difference old-all new-all)]
+      (when (seq dropped)
+        (conj! v {:kind :class-properties-removed
+                  :class cls :removed dropped})))
+    ;; Cannot add brand-new :required properties or tighten :optional -> :required
+    (let [newly-required (set/difference new-req old-req)]
+      (when (seq newly-required)
+        (conj! v {:kind :required-properties-added
+                  :class cls :added newly-required})))
+    (persistent! v)))
+
+(defn check-additive-transition!
+  "Verify that TO-SCHEMA is a strictly monotonic additive evolution of
+  FROM-SCHEMA.
+
+  Permits:
+  - Adding new classes and new attributes
+  - Adding new `:optional` properties to existing classes
+  - Moving an existing class property from `:required` to `:optional` (widening)
+  - Adding `:index-roles` to existing attributes (subject to oac/v1 safety)
+  - Widening constraints (`:max-length` increased, `:allowed-values` superset)
+
+  Refuses fail-closed with `:incompatible-schema-evolution` on:
+  - Removing classes or attributes
+  - Changing attribute `:value-type`, `:cardinality`, or `:key-visibility`
+  - Changing class `:primary-key`
+  - Adding `:required` properties to an existing class
+  - Removing `:index-roles` or narrowing constraints."
+  [from-schema to-schema]
+  (let [from (normalize-schema-doc from-schema)
+        to (normalize-schema-doc to-schema)
+        violations (transient [])]
+    ;; Check all old attributes remain and evolve monotonically
+    (doseq [[attr old-spec] (:attributes from)]
+      (if-let [new-spec (get-in to [:attributes attr])]
+        (doseq [viol (check-attr-evolution-violations attr old-spec new-spec)]
+          (conj! violations viol))
+        (conj! violations {:kind :attribute-removed :attribute attr})))
+    ;; Check all old classes remain and evolve monotonically
+    (doseq [[cls old-cls] (:classes from)]
+      (if-let [new-cls (get-in to [:classes cls])]
+        (doseq [viol (check-class-evolution-violations cls old-cls new-cls)]
+          (conj! violations viol))
+        (conj! violations {:kind :class-removed :class cls})))
+    (let [vs (persistent! violations)]
+      (when (seq vs)
+        (reject! :incompatible-schema-evolution
+                 (str "Breaking schema evolution detected (" (count vs) " violation(s))")
+                 {:violations vs}))
+      {:compatible? true
+       :from-cid (schema-cid from-schema)
+       :to-cid (schema-cid to-schema)})))
+
+(defn verify-schema-evolution-chain!
+  "Verify a monotonic additive `:schema-evolution-chain` against SCHEMA-STORE.
+
+  Supports either:
+  - A linear vector of schema CIDs `[cid0 cid1 ... cidN]`, OR
+  - A merge chain map `{:base base-cid :branches {parent-cid [cid0 ... cidK]} :merged merged-cid}`."
+  [chain schema-store]
+  (let [fetch! (fn [cid]
+                 (or (get schema-store cid)
+                     (reject! :missing-schema
+                              (str "Schema CID missing from schema store: " cid)
+                              {:schema-cid cid})))]
+    (cond
+      (vector? chain)
+      (do
+        (when (empty? chain)
+          (reject! :incompatible-schema-evolution
+                   "Empty :schema-evolution-chain" {:chain chain}))
+        (doseq [cid chain] (fetch! cid))
+        (doseq [[a b] (partition 2 1 chain)]
+          (check-additive-transition! (fetch! a) (fetch! b)))
+        {:verified? true :steps (max 0 (dec (count chain))) :head (peek chain)})
+
+      (map? chain)
+      (let [{:keys [base branches merged]} chain]
+        (when-not (and (string? base) (map? branches) (seq branches) (string? merged))
+          (reject! :incompatible-schema-evolution
+                   "Invalid merge :schema-evolution-chain shape"
+                   {:chain chain}))
+        (let [base-doc (fetch! base)
+              merged-doc (fetch! merged)]
+          (check-additive-transition! base-doc merged-doc)
+          (doseq [[parent-cid branch-chain] branches]
+            (when-not (and (vector? branch-chain) (= base (first branch-chain)))
+              (reject! :incompatible-schema-evolution
+                       (str "Branch schema evolution chain for " parent-cid " must start at base " base)
+                       {:parent parent-cid :base base :branch-chain branch-chain}))
+            (verify-schema-evolution-chain! branch-chain schema-store)
+            (check-additive-transition! (fetch! (peek branch-chain)) merged-doc))
+          {:verified? true :base base :merged merged :branch-count (count branches)}))
+
+      :else
+      (reject! :incompatible-schema-evolution
+               "Unsupported :schema-evolution-chain representation"
+               {:chain chain}))))
+
+(defn- merge-two-attr-specs! [attr a b]
+  (when (not= (:value-type a) (:value-type b))
+    (reject! :incompatible-schema-evolution
+             (str "Divergent branches define incompatible :value-type for " attr)
+             {:attribute attr :left (:value-type a) :right (:value-type b)}))
+  (when (not= (:cardinality a) (:cardinality b))
+    (reject! :incompatible-schema-evolution
+             (str "Divergent branches define incompatible :cardinality for " attr)
+             {:attribute attr :left (:cardinality a) :right (:cardinality b)}))
+  (when (not= (:key-visibility a) (:key-visibility b))
+    (reject! :incompatible-schema-evolution
+             (str "Divergent branches define incompatible :key-visibility for " attr)
+             {:attribute attr :left (:key-visibility a) :right (:key-visibility b)}))
+  (let [merged-roles (set/union (:index-roles a) (:index-roles b))
+        merged-max (cond
+                     (or (nil? (:max-length a)) (nil? (:max-length b))) nil
+                     :else (max (:max-length a) (:max-length b)))
+        merged-allowed (cond
+                         (or (nil? (:allowed-values a)) (nil? (:allowed-values b))) nil
+                         :else (set/union (set (:allowed-values a)) (set (:allowed-values b))))
+        base-merged (merge a b {:index-roles merged-roles})
+        merged-1 (if (contains? base-merged :max-length)
+                   (if (some? merged-max)
+                     (assoc base-merged :max-length merged-max)
+                     (dissoc base-merged :max-length))
+                   base-merged)
+        merged (if (contains? merged-1 :allowed-values)
+                 (if (some? merged-allowed)
+                   (assoc merged-1 :allowed-values merged-allowed)
+                   (dissoc merged-1 :allowed-values))
+                 merged-1)]
+    ;; Validate merged attr against oac/v1 rules
+    (sidx/validate-attr-spec! attr merged)))
+
+(defn- merge-two-class-specs! [cls a b]
+  (when (not= (:primary-key a) (:primary-key b))
+    (reject! :incompatible-schema-evolution
+             (str "Divergent branches define incompatible :primary-key for class " cls)
+             {:class cls :left (:primary-key a) :right (:primary-key b)}))
+  (let [req (set/intersection (set (:required a)) (set (:required b)))
+        all-props (set/union (set (:required a)) (set (:optional a))
+                             (set (:required b)) (set (:optional b)))
+        opt (set/difference all-props req)]
+    (merge a b {:primary-key (:primary-key a)
+                :required req
+                :optional opt})))
+
+(defn merge-schemas!
+  "Deterministically merge additive schema evolutions from PARENT-SCHEMAS rooted
+  at BASE-SCHEMA. Verifies every parent evolved monotonically from BASE-SCHEMA
+  and rejects conflicting divergent definitions with `:incompatible-schema-evolution`."
+  [base-schema parent-schemas]
+  (let [base (normalize-schema-doc base-schema)
+        parents (mapv normalize-schema-doc parent-schemas)]
+    (doseq [ps parents]
+      (check-additive-transition! base ps))
+    (let [all-attrs (distinct (mapcat (comp keys :attributes) parents))
+          merged-attrs
+          (into {}
+                (map (fn [attr]
+                       (let [specs (keep #(get-in % [:attributes attr]) parents)
+                             merged (reduce #(merge-two-attr-specs! attr %1 %2) specs)]
+                         [attr merged])))
+                all-attrs)
+          all-classes (distinct (mapcat (comp keys :classes) parents))
+          merged-classes
+          (into {}
+                (map (fn [cls]
+                       (let [specs (keep #(get-in % [:classes cls]) parents)
+                             merged (reduce #(merge-two-class-specs! cls %1 %2) specs)]
+                         [cls merged])))
+                all-classes)
+          merged-doc (-> base
+                         (assoc :attributes merged-attrs
+                                :classes merged-classes))]
+      ;; Verify final merged schema is a monotonic transition from base and every parent
+      (check-additive-transition! base merged-doc)
+      (doseq [ps parents]
+        (check-additive-transition! ps merged-doc))
+      merged-doc)))
+
+;; ---------------------------------------------------------------------------
+;; Ancestor closure & causal DAG validation
+;; ---------------------------------------------------------------------------
+
+(defn build-closure!
+  "Walk and validate the union ancestor closure of HEAD-CIDS in COMMIT-STORE.
+
+  Enforces fail-closed:
+  - Missing commit (`:missing-parent`)
+  - Structural commit validity (`validate-commit-structure!`)
+  - Exact causal height `:epoch = 1 + max(parent epochs)` (`:invalid-epoch`)
+  - Consistent `:database-id` across closure (`:database-mismatch`)
+  - Consistent `:model-contract-root` & `:admission-policy-root` (`:incompatible-heads`)
+  - Exactly one genesis commit (`:unrelated-histories`)
+  - Bounded closure size `:max-closure` (`:closure-too-large`)."
+  ([head-cids commit-store] (build-closure! head-cids commit-store {}))
+  ([head-cids commit-store {:keys [max-closure] :or {max-closure default-max-closure}}]
+   (when (empty? head-cids)
+     (reject! :invalid-heads "At least one head CID is required" {:heads head-cids}))
+   (let [visited (loop [queue (vec head-cids)
+                        seen {}]
+                   (if (empty? queue)
+                     seen
+                     (let [cid (peek queue)
+                           rest-q (pop queue)]
+                       (if (contains? seen cid)
+                         (recur rest-q seen)
+                         (do
+                           (when (>= (count seen) max-closure)
+                             (reject! :closure-too-large
+                                      (str "Commit closure exceeded max-closure " max-closure)
+                                      {:max-closure max-closure}))
+                           (let [commit (or (get commit-store cid)
+                                            (reject! :missing-parent
+                                                     (str "Commit missing from store: " cid)
+                                                     {:commit-cid cid}))]
+                             (validate-commit-structure! commit)
+                             (recur (into rest-q (:parents commit))
+                                    (assoc seen cid commit))))))))
+         ;; Validate database-id, model-contract-root, admission-policy-root consistency
+         first-head (get visited (first head-cids))
+         db-id (:database-id first-head)
+         model-root (:model-contract-root first-head)
+         adm-root (:admission-policy-root first-head)
+         _ (doseq [[cid c] visited]
+             (when (not= db-id (:database-id c))
+               (reject! :database-mismatch
+                        (str "Commit " cid " belongs to database " (:database-id c)
+                             ", expected " db-id)
+                        {:commit-cid cid :expected db-id :actual (:database-id c)})))
+         _ (doseq [h head-cids
+                   :let [c (get visited h)]]
+             (when (or (not= model-root (:model-contract-root c))
+                       (not= adm-root (:admission-policy-root c)))
+               (reject! :incompatible-heads
+                        "Heads have divergent :model-contract-root or :admission-policy-root"
+                        {:head h})))
+         ;; Validate exact causal height epoch for every commit in closure
+         _ (doseq [[cid c] visited
+                   :let [ps (:parents c)
+                         ep (:epoch c)]]
+             (if (empty? ps)
+               (when-not (zero? ep)
+                 (reject! :invalid-epoch
+                          (str "Genesis commit " cid " has forged epoch " ep " (must be 0)")
+                          {:commit-cid cid :epoch ep :expected 0}))
+               (let [expected (inc (apply max (map #(:epoch (get visited %)) ps)))]
+                 (when-not (= ep expected)
+                   (reject! :invalid-epoch
+                            (str "Commit " cid " has forged epoch " ep " (expected " expected ")")
+                            {:commit-cid cid :epoch ep :expected expected})))))
+         ;; Validate single shared genesis
+         geneses (vec (for [[cid c] visited :when (empty? (:parents c))] cid))
+         _ (when (not= 1 (count geneses))
+             (reject! :unrelated-histories
+                      (str "Closure must share exactly one genesis, found " (count geneses))
+                      {:geneses geneses}))
+         ;; Compute per-commit proper ancestor set in topological (epoch, cid) order
+         topo (->> visited
+                   (sort-by (fn [[cid c]] [(:epoch c) cid]))
+                   (mapv first))
+         ancestors (reduce
+                    (fn [acc cid]
+                      (let [ps (:parents (get visited cid))
+                            anc (reduce (fn [s p]
+                                          (-> s (conj p) (set/union (get acc p))))
+                                        #{}
+                                        ps)]
+                        (assoc acc cid anc)))
+                    {}
+                    topo)]
+     {:commits visited
+      :topo topo
+      :ancestors ancestors
+      :genesis (first geneses)
+      :database-id db-id
+      :model-contract-root model-root
+      :admission-policy-root adm-root})))
+
+(defn reduce-heads
+  "Remove duplicates and any head that is already an ancestor of another head."
+  [head-cids ancestors]
+  (let [uniq (vec (distinct head-cids))]
+    (vec (remove (fn [h]
+                   (some (fn [other]
+                           (and (not= h other)
+                                (contains? (get ancestors other) h)))
+                         uniq))
+                 uniq))))
+
+(defn merge-bases
+  "Compute the maximal common ancestors of REDUCED-HEADS."
+  [reduced-heads ancestors]
+  (let [closures (map (fn [h] (conj (get ancestors h) h)) reduced-heads)
+        common (apply set/intersection closures)]
+    (->> common
+         (remove (fn [c]
+                   (some (fn [other]
+                           (and (not= c other)
+                                (contains? (get ancestors other) c)))
+                         common)))
+         sort
+         vec)))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic Datom merge (`kotobase.merge/v1`)
+;; ---------------------------------------------------------------------------
+
+(defn- normalize-tx-event [commit-cid epoch idx raw]
+  (cond
+    (and (vector? raw) (= 4 (count raw)))
+    (let [[e a v added] raw]
+      {:e e :a a :v v :added (boolean added)
+       :commit-cid commit-cid :epoch epoch :index idx
+       :stamp [epoch commit-cid idx]})
+
+    (and (vector? raw) (= 5 (count raw)))
+    (let [[e a v _tx added] raw]
+      {:e e :a a :v v :added (boolean added)
+       :commit-cid commit-cid :epoch epoch :index idx
+       :stamp [epoch commit-cid idx]})
+
+    (map? raw)
+    (let [added (if (contains? raw :added)
+                  (boolean (:added raw))
+                  (= :assert (:op raw)))]
+      {:e (:e raw) :a (:a raw) :v (:v raw) :added added
+       :commit-cid commit-cid :epoch epoch :index idx
+       :stamp [epoch commit-cid idx]})
+
+    :else
+    (reject! :invalid-tx-datom "Unsupported tx datom representation" {:datom raw})))
+
+(defn- happens-before? [x y ancestors]
+  (or (contains? (get ancestors (:commit-cid y)) (:commit-cid x))
+      (and (= (:commit-cid x) (:commit-cid y))
+           (< (:index x) (:index y)))))
+
+(defn- stamp-compare [s1 s2]
+  ;; [epoch commit-cid index] ascending
+  (let [[e1 c1 i1] s1
+        [e2 c2 i2] s2
+        ce (compare e1 e2)]
+    (if (not= 0 ce)
+      ce
+      (let [cc (compare c1 c2)]
+        (if (not= 0 cc)
+          cc
+          (compare i1 i2))))))
+
+(defn resolve-datoms
+  "Run deterministic `kotobase.merge/v1` Datom conflict resolution over a
+  validated closure and merged schema.
+
+  Rules:
+  1. Observed-remove tombstones: a retraction removes only assertions it
+     causally observed; for `:cardinality/one`, a causally later assertion of
+     a different value also supersedes an observed earlier assertion.
+  2. Concurrent retraction vs assertion (add-wins): surviving live assertion
+     is explicitly re-asserted in `:resolution-tx`.
+  3. `:cardinality/one` concurrent conflict: causal `(epoch, commit-cid, index)`
+     LWW picks the single winner; every losing value is explicitly retracted
+     in `:resolution-tx`.
+  4. `:cardinality/many`: set-union of all surviving live values."
+  [closure merged-schema]
+  (let [{:keys [commits topo ancestors]} closure
+        attrs (:attributes (normalize-schema-doc merged-schema))
+        ;; Collect all normalized events in topological order
+        events (vec (mapcat
+                     (fn [cid]
+                       (let [c (get commits cid)
+                             ep (:epoch c)
+                             raw-tx (or (:tx-datoms c) (:resolution-tx c) [])]
+                         (map-indexed #(normalize-tx-event cid ep %1 %2) raw-tx)))
+                     topo))
+        by-ea (group-by (juxt :e :a) events)]
+    (loop [ea-keys (sort sidx/compare-vals (keys by-ea))
+           visible (transient [])
+           retractions (transient [])
+           re-assertions (transient [])]
+      (if (empty? ea-keys)
+        (let [vis-sorted (->> (persistent! visible)
+                              (sort-by (juxt :e :a :v) sidx/compare-vals)
+                              vec)
+              res-tx (into (vec (sort-by (juxt :e :a :v) sidx/compare-vals (persistent! retractions)))
+                           (sort-by (juxt :e :a :v) sidx/compare-vals (persistent! re-assertions)))]
+          {:visible-datoms vis-sorted
+           :resolution-tx res-tx
+           :logical-checkpoint-root (compute-cidv1 :dag-cbor vis-sorted)
+           :tx-root (compute-cidv1 :dag-cbor res-tx)})
+        (let [[e a :as ea] (first ea-keys)
+              evts (get by-ea ea)
+              spec (get attrs a)
+              card (if spec (:cardinality spec) :cardinality/one)
+              assertions (filter :added evts)
+              retract-evts (remove :added evts)
+              ;; Step 1: determine live assertions (not removed by any causally later event)
+              live-assertions
+              (filter
+               (fn [ass]
+                 (not-any?
+                  (fn [other]
+                    (and (happens-before? ass other ancestors)
+                         (or (and (not (:added other))
+                                  (= (:v other) (:v ass)))
+                             (and (= :cardinality/one card)
+                                  (:added other)
+                                  (not= (:v other) (:v ass))))))
+                  evts))
+               assertions)
+              live-by-val (group-by :v live-assertions)]
+          (if (empty? live-by-val)
+            ;; All assertions observed & retracted -> tombstone wins!
+            (recur (rest ea-keys) visible retractions re-assertions)
+            (if (= :cardinality/one card)
+              ;; Step 2 & 3: LWW by greatest (epoch, commit-cid, index) stamp
+              (let [ranked (->> live-by-val
+                                (map (fn [[v vs]]
+                                       (let [max-stamp (reduce (fn [a b]
+                                                                 (if (pos? (stamp-compare b a)) b a))
+                                                               (map :stamp vs))]
+                                         {:v v :max-stamp max-stamp :assertions vs})))
+                                (sort (fn [x y] (stamp-compare (:max-stamp y) (:max-stamp x)))))
+                    winner (first ranked)
+                    losers (rest ranked)
+                    win-v (:v winner)
+                    ;; Check if winner had an unobserved concurrent retraction (add-wins)
+                    unobserved-retract?
+                    (some (fn [r]
+                            (and (= win-v (:v r))
+                                 (not-any? #(happens-before? r % ancestors)
+                                           (:assertions winner))))
+                          retract-evts)]
+                (conj! visible {:e e :a a :v win-v :stamp (:max-stamp winner)})
+                (doseq [l losers]
+                  (conj! retractions {:op :retract :e e :a a :v (:v l)
+                                      :added false :reason :lww-loser}))
+                (when unobserved-retract?
+                  (conj! re-assertions {:op :assert :e e :a a :v win-v
+                                        :added true :reason :add-wins}))
+                (recur (rest ea-keys) visible retractions re-assertions))
+              ;; Cardinality/many: set-union of all surviving live values
+              (do
+                (doseq [[v vs] (sort-by first sidx/compare-vals live-by-val)]
+                  (let [max-stamp (reduce (fn [a b]
+                                            (if (pos? (stamp-compare b a)) b a))
+                                          (map :stamp vs))
+                        unobserved-retract?
+                        (some (fn [r]
+                                (and (= v (:v r))
+                                     (not-any? #(happens-before? r % ancestors) vs)))
+                              retract-evts)]
+                    (conj! visible {:e e :a a :v v :stamp max-stamp})
+                    (when unobserved-retract?
+                      (conj! re-assertions {:op :assert :e e :a a :v v
+                                            :added true :reason :add-wins}))))
+                (recur (rest ea-keys) visible retractions re-assertions)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Commit constructors & full merge / verify-merge workflow
+;; ---------------------------------------------------------------------------
+
+(defn make-v1-commit
+  "Construct and validate a `kotobase.logical-commit/v1` commit (0..1 parent).
+  Preserves v1 identity fields without adding v2-only keys."
+  [{:keys [database-id parents epoch tx-root logical-checkpoint-root
+           schema-root model-contract-root admission-policy-root
+           tx-datoms]}]
+  (let [ps (vec (or parents []))
+        c (cond-> {:format format-v1
+                   :database-id database-id
+                   :parents ps
+                   :epoch epoch
+                   :tx-root tx-root
+                   :logical-checkpoint-root logical-checkpoint-root
+                   :schema-root schema-root
+                   :model-contract-root model-contract-root
+                   :admission-policy-root admission-policy-root}
+            (some? tx-datoms) (assoc :tx-datoms tx-datoms))]
+    (validate-commit-structure! c)
+    {:commit c
+     :cid (commit-cid c)}))
+
+(defn- branch-schema-chain
+  "Collect a directed causal path of distinct schema-roots from BASE-CID to HEAD-CID."
+  [base-cid head-cid closure]
+  (let [{:keys [commits ancestors]} closure
+        path (loop [cur head-cid
+                    acc [head-cid]]
+               (if (= cur base-cid)
+                 (vec (reverse acc))
+                 (let [ps (:parents (get commits cur))
+                       next-p (first (filter #(or (= % base-cid)
+                                                  (contains? (get ancestors %) base-cid))
+                                             ps))]
+                   (if next-p
+                     (recur next-p (conj acc next-p))
+                     (vec (reverse acc))))))]
+    (->> path
+         (map #(:schema-root (get commits %)))
+         (reduce (fn [acc sr]
+                   (if (= (peek acc) sr) acc (conj acc sr)))
+                 []))))
+
+(defn merge-commits
+  "Merge HEAD-CIDS across COMMIT-STORE and SCHEMA-STORE, producing a
+  deterministic `kotobase.logical-commit/v2` commit with monotonic additive
+  `:schema-evolution-chain`, optional CIDv1-only additive view roots, and
+  resolved Datom checkpoint.
+
+  If one reduced head remains, returns `{:status :fast-forward :commit-cid h}`."
+  ([head-cids commit-store schema-store]
+   (merge-commits head-cids commit-store schema-store {}))
+  ([head-cids commit-store schema-store {:keys [view-roots max-closure]
+                                         :or {max-closure default-max-closure}}]
+   (let [distinct-heads (vec (distinct head-cids))
+         _ (when (> (count distinct-heads) max-fan-in)
+             (reject! :fan-in-exceeded
+                      (str "Merge fan-in " (count distinct-heads) " exceeds maximum " max-fan-in)
+                      {:fan-in (count distinct-heads) :max-fan-in max-fan-in}))
+         closure (build-closure! distinct-heads commit-store {:max-closure max-closure})
+         reduced (reduce-heads distinct-heads (:ancestors closure))]
+     (if (= 1 (count reduced))
+       {:status :fast-forward
+        :commit-cid (first reduced)
+        :commit (get-in closure [:commits (first reduced)])}
+       (let [parents (canonical-parents reduced)
+             bases (merge-bases parents (:ancestors closure))
+             commits (:commits closure)
+             epoch (inc (apply max (map #(:epoch (get commits %)) parents)))
+             ;; Schema evolution verification & monotonic additive merge
+             base-cid (first bases)
+             base-schema-cid (:schema-root (get commits base-cid))
+             fetch-schema! (fn [scid]
+                             (or (get schema-store scid)
+                                 (reject! :missing-schema
+                                          (str "Schema CID missing: " scid)
+                                          {:schema-cid scid})))
+             base-schema (fetch-schema! base-schema-cid)
+             ;; Verify every parent->child schema transition across the entire closure
+             _ (doseq [[_cid c] commits
+                       p (:parents c)]
+                 (let [p-sr (:schema-root (get commits p))
+                       c-sr (:schema-root c)]
+                   (when (not= p-sr c-sr)
+                     (check-additive-transition! (fetch-schema! p-sr) (fetch-schema! c-sr)))))
+             ;; Verify every branch's schema transitions from merge base
+             branch-chains (into (sorted-map)
+                                 (map (fn [p]
+                                        (let [ch (branch-schema-chain base-cid p closure)]
+                                          (verify-schema-evolution-chain! ch schema-store)
+                                          [p ch])))
+                                 parents)
+             parent-schemas (mapv #(fetch-schema! (:schema-root (get commits %))) parents)
+             merged-schema (merge-schemas! base-schema parent-schemas)
+             merged-schema-cid (schema-cid merged-schema)
+             evolution-chain {:base base-schema-cid
+                              :branches branch-chains
+                              :merged merged-schema-cid}
+             ;; Verify optional additive view roots are CIDv1-only
+             checked-views (when (some? view-roots)
+                             (when-not (map? view-roots)
+                               (reject! :invalid-view-roots "view-roots must be a map"
+                                        {:view-roots view-roots}))
+                             (let [unknown (seq (remove additive-view-root-keys (keys view-roots)))]
+                               (when unknown
+                                 (reject! :unknown-view-root-keys
+                                          (str "Unknown view-root keys: " (pr-str (vec unknown)))
+                                          {:unknown (set unknown)})))
+                             (doseq [[k v] view-roots :when (some? v)]
+                               (validate-cidv1! k v))
+                             view-roots)
+             ;; Deterministic Datom conflict resolution
+             resolved (resolve-datoms closure merged-schema)
+             commit (merge
+                     {:format format-v2
+                      :merge-policy merge-policy-v1
+                      :database-id (:database-id closure)
+                      :parents parents
+                      :epoch epoch
+                      :tx-root (:tx-root resolved)
+                      :logical-checkpoint-root (:logical-checkpoint-root resolved)
+                      :schema-root merged-schema-cid
+                      :model-contract-root (:model-contract-root closure)
+                      :admission-policy-root (:admission-policy-root closure)
+                      :schema-evolution-chain evolution-chain
+                      :resolution-tx (:resolution-tx resolved)}
+                     checked-views)]
+         (validate-commit-structure! commit)
+         ;; Also verify the assembled schema-evolution-chain with the merged schema in store
+         (verify-schema-evolution-chain!
+          evolution-chain
+          (assoc schema-store merged-schema-cid merged-schema))
+         {:status :merged
+          :cid (commit-cid commit)
+          :commit commit
+          :merge-bases bases
+          :merged-schema merged-schema
+          :merged-schema-cid merged-schema-cid
+          :visible-datoms (:visible-datoms resolved)
+          :resolution-tx (:resolution-tx resolved)})))))
+
+(defn verify-merge!
+  "Verify a stored `kotobase.logical-commit/v2` commit against COMMIT-STORE and
+  SCHEMA-STORE by validating structure, view roots, schema evolution chain,
+  closure causality, and recomputing the deterministic Datom merge."
+  [merge-cid commit-store schema-store]
+  (let [stored (or (get commit-store merge-cid)
+                   (reject! :missing-commit
+                            (str "Merge commit missing from store: " merge-cid)
+                            {:commit-cid merge-cid}))]
+    (validate-commit-structure! stored)
+    (when-not (= format-v2 (:format stored))
+      (reject! :not-a-merge-commit
+               "verify-merge! requires a kotobase.logical-commit/v2 commit"
+               {:format (:format stored)}))
+    (when-let [chain (:schema-evolution-chain stored)]
+      (verify-schema-evolution-chain! chain schema-store))
+    (let [view-roots (not-empty (select-keys stored additive-view-root-keys))
+          recomputed (merge-commits (:parents stored)
+                                    (dissoc commit-store merge-cid)
+                                    schema-store
+                                    {:view-roots view-roots})]
+      (when-not (= :merged (:status recomputed))
+        (reject! :redundant-merge
+                 "Stored merge commit has redundant ancestor parents"
+                 {:commit-cid merge-cid :parents (:parents stored)}))
+      (when-not (= (:epoch stored) (get-in recomputed [:commit :epoch]))
+        (reject! :invalid-epoch
+                 "Stored merge commit epoch does not match causal height"
+                 {:stored (:epoch stored) :expected (get-in recomputed [:commit :epoch])}))
+      (when-not (= (:logical-checkpoint-root stored)
+                   (get-in recomputed [:commit :logical-checkpoint-root]))
+        (reject! :checkpoint-root-mismatch
+                 "Stored merge checkpoint root does not match deterministic replay"
+                 {:stored (:logical-checkpoint-root stored)
+                  :expected (get-in recomputed [:commit :logical-checkpoint-root])}))
+      (when-not (= merge-cid (:cid recomputed))
+        (reject! :commit-cid-mismatch
+                 "Stored merge commit CID does not match deterministic recomputation"
+                 {:stored merge-cid :expected (:cid recomputed)}))
+      {:verified? true
+       :cid merge-cid
+       :visible-datoms (:visible-datoms recomputed)
+       :resolution-tx (:resolution-tx recomputed)})))

@@ -147,6 +147,42 @@ records, decision bases, and content addresses—not raw identity evidence or
 credentials. `kotobase.causal-trust` remains the explicitly named numeric-
 revision compatibility route; the two basis types are never translated.
 
+### Versioned ADL signalling, OAC selective indexing & `logical-commit/v2` evolution (`KOTOBA-984`)
+
+Aligned with the [`kotoba/oac/v1` SSOT](https://github.com/kotoba-lang/kotoba-lang/blob/main/docs/lang/ontology-as-code.md)
+and [`KOTOBA-984` measured IPLD layout boundary](https://github.com/kotoba-lang/kotoba-lang/blob/main/docs/adr/ADR-kotoba-ipld-layout-and-schema-optimization.md)
+(with zero dependency on Yataverse or any host/service per `ADR-0050`):
+
+- **`kotobase.adl-signalling`** (`src/kotobase/adl_signalling.cljk`): closes
+  [`ADR-2609060000`](docs/adr/2609060000-ipld-adl-selector-car-boundaries.md)
+  Rollout #1 with versioned ADL descriptor validation and negotiation across
+  `:kotoba.layout.ordered-index/v1`, `:kotoba.layout.column-dag/v1`,
+  `:kotoba.layout.paged-csr/v1`, `:kotoba.layout.row-dag/v1`, and `:ipld.fbl/v1`,
+  failing closed on unknown versions/formats/comparators/budgets and refusing
+  ordered scans over `:opaque-unordered` keys
+  (`:kotobase.storage/opaque-unordered-range-refused`).
+- **`kotobase.selective-index`** (`src/kotobase/selective_index.cljk`):
+  canonical 5-tuple datoms `[e a v tx added]` + optional `:bitemporal`
+  `{:valid-from :valid-to}` metadata, `kotoba/oac/v1`-driven selective index
+  materialization (`EAVT` baseline, declared plaintext `AVET` with exact
+  half-open `[lo, hi)` range scan, declared `:ref`/`:cid/*` `VAET`, opt-in
+  `AEVT`), `as-of-tx` / `as-of-valid` queries, and a deterministic comparison
+  oracle against legacy full-4-index materialization.
+- **`kotobase.commit-evolution`** (`src/kotobase/commit_evolution.cljk`): closes
+  the monotonic additive schema-evolution gate in
+  [`ADR-2610101200`](docs/adr/2610101200-multi-parent-deterministic-merge.md),
+  preserving `kotobase.logical-commit/v1` canonical bytes untouched while adding
+  `:schema-evolution-chain` verification, CIDv1-only optional additive view
+  roots (`:column-root`, `:csr-root`, `:oac-schema-cid`, `:carv2-hint`), and
+  deterministic `kotobase.merge/v1` Datom conflict resolution.
+
+Run the portable verification suite (`test/kotobase/schema_optimization_test.cljk`)
+with Babashka:
+
+```bash
+bb scripts/verify-schema-optimization.bb
+```
+
 **The datom database of the kotoba stack.** kotobase persists, indexes,
 queries, and time-versions the datom model that the
 [**`kotoba`**](https://github.com/kotoba-lang/kotoba) language defines
