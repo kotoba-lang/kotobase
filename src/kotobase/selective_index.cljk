@@ -1,0 +1,636 @@
+(ns kotobase.selective-index
+  "Schema-driven selective datom indexing and bitemporal 5-tuple datoms.
+
+  Implements the kotoba/oac/v1 and KOTOBA-984 selective indexing contract:
+  - Canonical 5-tuple Datom `[e a v tx added]` with optional `:bitemporal`
+    metadata `{:valid-from t1 :valid-to t2}` (half-open `[valid-from, valid-to)`).
+  - Materializes indexes strictly from declared `kotoba/oac/v1` attribute specs:
+      * EAVT: always materialized as authoritative baseline.
+      * AVET: materialized ONLY when `:avet` is in `:index-roles` AND
+              `:key-visibility` is NOT `:opaque-unordered` (fail-closed
+              `:kotobase.schema/opaque-unordered-avet-conflict`).
+      * VAET: materialized ONLY for `:ref` or `:cid/*` attributes declaring
+              `:vaet` (non-ref declaring `:vaet` fails closed).
+      * AEVT: omitted by default unless `:aevt` is explicitly declared.
+  - Exact half-open `[lo, hi)` AVET range scan, EAVT point lookup, VAET
+    reverse-ref lookup, `as-of-tx` transaction-time views, and `as-of-valid`
+    bitemporal queries.
+  - Deterministic comparison oracle measuring selective vs full-4-index entry
+    reduction and verifying query parity."
+  (:require [kotobase.adl-signalling :as adl]))
+
+(def valid-index-roles
+  "Closed set of datom index roles in kotoba/oac/v1."
+  #{:eavt :avet :vaet :aevt})
+
+(def valid-key-visibilities
+  "Closed set of key visibility modes in kotoba/oac/v1."
+  #{:ordered-plaintext :opaque-unordered})
+
+(def valid-storage-tiers
+  "Closed set of storage tier hints in kotoba/oac/v1."
+  #{:inline-datom :columnar-arrow :external-fbl :paged-csr})
+
+(def valid-temporal-modes
+  "Closed set of temporal modes in kotoba/oac/v1."
+  #{:tx-only :bitemporal :current-only})
+
+(def valid-cardinalities
+  "Accepted cardinality keywords (kotoba/oac/v1 and Datomic-compatible)."
+  #{:one :many :zero-or-one
+    :cardinality/one :cardinality/many
+    :db.cardinality/one :db.cardinality/many})
+
+(defn- reject!
+  [reason message data]
+  (throw (ex-info message
+                  (assoc data
+                         :type reason
+                         :kotobase.selective-index/reason reason))))
+
+(defn normalize-cardinality
+  "Normalize cardinality keywords to `:cardinality/one` or `:cardinality/many`."
+  [c]
+  (case c
+    (:one :zero-or-one :cardinality/one :db.cardinality/one nil) :cardinality/one
+    (:many :cardinality/many :db.cardinality/many) :cardinality/many
+    (reject! :kotobase.schema/invalid-cardinality
+             (str "Invalid attribute cardinality: " (pr-str c))
+             {:cardinality c :supported valid-cardinalities})))
+
+(defn ref-value-type?
+  "True iff VALUE-TYPE denotes a reference or typed CID (`:ref`, `:db.type/ref`,
+  `:kotoba/Ref`, or any `:cid/*` keyword)."
+  [value-type]
+  (boolean
+   (and (keyword? value-type)
+        (or (= :ref value-type)
+            (= :db.type/ref value-type)
+            (= :kotoba/Ref value-type)
+            (= "cid" (namespace value-type))))))
+
+;; ---------------------------------------------------------------------------
+;; Total deterministic comparator for heterogeneous datom keys
+;; ---------------------------------------------------------------------------
+
+(defn- type-rank [x]
+  (cond
+    (nil? x)     0
+    (boolean? x) 1
+    (number? x)  2
+    (string? x)  3
+    (keyword? x) 4
+    (symbol? x)  5
+    (vector? x)  6
+    (set? x)     7
+    (map? x)     8
+    :else        9))
+
+(declare compare-vals)
+
+(defn- compare-seqs [xs ys]
+  (loop [a (seq xs) b (seq ys)]
+    (cond
+      (and (nil? a) (nil? b)) 0
+      (nil? a) -1
+      (nil? b) 1
+      :else
+      (let [c (compare-vals (first a) (first b))]
+        (if (zero? c)
+          (recur (next a) (next b))
+          c)))))
+
+(defn compare-vals
+  "Total, deterministic comparator over Kotobase datom values and composite keys.
+  Never throws ClassCastException on mixed types."
+  [a b]
+  (if (= a b)
+    0
+    (let [ra (type-rank a)
+          rb (type-rank b)]
+      (if (not= ra rb)
+        (compare ra rb)
+        (cond
+          (nil? a)     0
+          (boolean? a) (compare a b)
+          (number? a)  (compare (double a) (double b))
+          (string? a)  (compare a b)
+          (keyword? a) (compare [(or (namespace a) "") (name a)]
+                                [(or (namespace b) "") (name b)])
+          (symbol? a)  (compare [(or (namespace a) "") (name a)]
+                                [(or (namespace b) "") (name b)])
+          (vector? a)  (compare-seqs a b)
+          (set? a)     (compare-seqs (sort compare-vals a) (sort compare-vals b))
+          (map? a)     (compare-seqs (sort-by first compare-vals (vec a))
+                                     (sort-by first compare-vals (vec b)))
+          :else        (compare (pr-str a) (pr-str b)))))))
+
+;; ---------------------------------------------------------------------------
+;; Schema validation (kotoba/oac/v1)
+;; ---------------------------------------------------------------------------
+
+(defn validate-attr-spec!
+  "Validate a single `kotoba/oac/v1` attribute schema entry fail-closed.
+  Returns the normalized attribute specification."
+  [attr spec]
+  (when-not (keyword? attr)
+    (reject! :kotobase.schema/invalid-attribute
+             (str "Attribute identifier must be a keyword: " (pr-str attr))
+             {:attribute attr}))
+  (when-not (map? spec)
+    (reject! :kotobase.schema/invalid-attribute
+             (str "Attribute schema spec must be a map for " attr)
+             {:attribute attr :spec spec}))
+  (let [roles (set (or (:index-roles spec) #{:eavt}))
+        vis (or (:key-visibility spec) :ordered-plaintext)
+        tier (or (:storage-tier spec) :inline-datom)
+        tmode (or (:temporal-mode spec) :tx-only)
+        vtype (or (:value-type spec) (:range spec) :kotoba/String)
+        card (normalize-cardinality (:cardinality spec))]
+    (when-not (every? valid-index-roles roles)
+      (let [bad (vec (remove valid-index-roles roles))]
+        (reject! :kotobase.schema/invalid-index-role
+                 (str "Invalid :index-roles on " attr ": " (pr-str bad))
+                 {:attribute attr :invalid-roles bad :allowed valid-index-roles})))
+    (when-not (contains? valid-key-visibilities vis)
+      (reject! :kotobase.schema/invalid-key-visibility
+               (str "Invalid :key-visibility on " attr ": " (pr-str vis))
+               {:attribute attr :key-visibility vis :allowed valid-key-visibilities}))
+    (when-not (contains? valid-storage-tiers tier)
+      (reject! :kotobase.schema/invalid-storage-tier
+               (str "Invalid :storage-tier on " attr ": " (pr-str tier))
+               {:attribute attr :storage-tier tier :allowed valid-storage-tiers}))
+    (when-not (contains? valid-temporal-modes tmode)
+      (reject! :kotobase.schema/invalid-temporal-mode
+               (str "Invalid :temporal-mode on " attr ": " (pr-str tmode))
+               {:attribute attr :temporal-mode tmode :allowed valid-temporal-modes}))
+    ;; Fail-closed conflict: opaque-unordered + :avet is strictly forbidden
+    (when (and (= :opaque-unordered vis) (contains? roles :avet))
+      (reject! :kotobase.schema/opaque-unordered-avet-conflict
+               (str "Attribute " attr " cannot declare :avet with :key-visibility :opaque-unordered")
+               {:attribute attr :index-roles roles :key-visibility vis}))
+    ;; VAET requires a ref or :cid/* value type
+    (when (and (contains? roles :vaet) (not (ref-value-type? vtype)))
+      (reject! :kotobase.schema/vaet-requires-ref-type
+               (str "Attribute " attr " declares :vaet but value-type " vtype " is not :ref or :cid/*")
+               {:attribute attr :value-type vtype :index-roles roles}))
+    ;; EAVT is always authoritative baseline
+    (let [effective-roles (conj roles :eavt)]
+      (assoc spec
+             :attribute attr
+             :value-type vtype
+             :cardinality card
+             :index-roles effective-roles
+             :key-visibility vis
+             :storage-tier tier
+             :temporal-mode tmode))))
+
+(defn validate-schema!
+  "Validate a map of `{attr-kw attr-spec}` against `kotoba/oac/v1` rules."
+  [schema]
+  (when-not (map? schema)
+    (reject! :kotobase.schema/invalid-schema
+             "Schema must be a map of {attribute-keyword spec}"
+             {:schema schema}))
+  (into {}
+        (map (fn [[attr spec]] [attr (validate-attr-spec! attr spec)]))
+        schema))
+
+;; ---------------------------------------------------------------------------
+;; Canonical 5-tuple Datom + optional bitemporal metadata
+;; ---------------------------------------------------------------------------
+
+(defn validate-bitemporal!
+  "Validate optional `:bitemporal` metadata `{:valid-from t1 :valid-to t2}`.
+  Uses half-open `[valid-from, valid-to)` validity intervals (`valid-to` nil
+  means open-ended `[valid-from, +inf)`)."
+  [bt]
+  (when (some? bt)
+    (when-not (map? bt)
+      (reject! :kotobase.temporal/invalid-valid-interval
+               "Bitemporal metadata must be a map {:valid-from ... :valid-to ...}"
+               {:bitemporal bt}))
+    (let [vf (:valid-from bt)
+          vt (:valid-to bt)]
+      (when (nil? vf)
+        (reject! :kotobase.temporal/invalid-valid-interval
+                 "Bitemporal metadata requires non-nil :valid-from"
+                 {:bitemporal bt}))
+      (when (and (some? vt) (not (neg? (compare-vals vf vt))))
+        (reject! :kotobase.temporal/invalid-valid-interval
+                 "Bitemporal interval must satisfy valid-from < valid-to (half-open)"
+                 {:valid-from vf :valid-to vt}))
+      {:valid-from vf :valid-to vt})))
+
+(defn datom
+  "Construct a canonical 5-tuple Datom record `[e a v tx added]` with optional
+  `:bitemporal` metadata `{:valid-from t1 :valid-to t2}`."
+  ([e a v tx added]
+   (datom e a v tx added nil))
+  ([e a v tx added bitemporal]
+   (when (nil? e)
+     (reject! :kotobase.datom/invalid-datom "Datom entity `e` must be non-nil" {:e e :a a}))
+   (when-not (keyword? a)
+     (reject! :kotobase.datom/invalid-datom "Datom attribute `a` must be a keyword" {:e e :a a}))
+   (when-not (and (integer? tx) (not (neg? tx)))
+     (reject! :kotobase.datom/invalid-datom "Datom `tx` must be a non-negative integer" {:tx tx}))
+   (when-not (boolean? added)
+     (reject! :kotobase.datom/invalid-datom "Datom `added` must be a boolean" {:added added}))
+   (let [bt (validate-bitemporal! bitemporal)]
+     (cond-> {:e e :a a :v v :tx tx :added added
+              :tuple [e a v tx added]}
+       (some? bt) (assoc :bitemporal bt)))))
+
+(defn normalize-datom
+  "Accept either a canonical datom map, a 5-tuple `[e a v tx added]`, or a
+  6-tuple `[e a v tx added bitemporal]` and return a validated datom record."
+  [d]
+  (cond
+    (and (vector? d) (= 5 (count d)))
+    (let [[e a v tx added] d]
+      (datom e a v tx added nil))
+
+    (and (vector? d) (= 6 (count d)))
+    (let [[e a v tx added bt] d]
+      (datom e a v tx added bt))
+
+    (map? d)
+    (datom (:e d) (:a d) (:v d) (:tx d) (:added d) (:bitemporal d))
+
+    :else
+    (reject! :kotobase.datom/invalid-datom
+             "Expected 5-tuple [e a v tx added], 6-tuple with bitemporal map, or datom map"
+             {:datom d})))
+
+(defn datom->tuple
+  "Extract the canonical 5-tuple `[e a v tx added]`."
+  [d]
+  [(:e d) (:a d) (:v d) (:tx d) (:added d)])
+
+;; ---------------------------------------------------------------------------
+;; Database construction & selective index materialization
+;; ---------------------------------------------------------------------------
+
+(defn default-adl-descriptor
+  "Build a validated v1 ordered-index ADL descriptor for a selective index DB."
+  ([] (default-adl-descriptor {}))
+  ([overrides]
+   (adl/descriptor
+    (merge {:format :kotoba.layout.ordered-index/v1
+            :schema adl/schema-version
+            :adl-version 1
+            :page-size 128
+            :root-mode :single-root
+            :comparator :canonical-edn
+            :compression :none
+            :hash-alg :sha2-256}
+           overrides))))
+
+(defn empty-db
+  "Create an empty selective-index database governed by `kotoba/oac/v1` SCHEMA."
+  ([schema] (empty-db schema {}))
+  ([schema opts]
+   (let [validated-schema (validate-schema! schema)
+         adl-desc (if-let [d (:adl opts)]
+                    (adl/validate-descriptor d)
+                    (default-adl-descriptor))]
+     {:schema validated-schema
+      :adl adl-desc
+      :max-tx -1
+      :as-of-tx nil
+      :as-of-valid nil
+      :indexes {:eavt (sorted-map-by compare-vals)
+                :avet (sorted-map-by compare-vals)
+                :vaet (sorted-map-by compare-vals)
+                :aevt (sorted-map-by compare-vals)}})))
+
+(defn- eavt-key [d] [(:e d) (:a d) (:v d) (:tx d) (:added d)])
+(defn- avet-key [d] [(:a d) (:v d) (:e d) (:tx d) (:added d)])
+(defn- vaet-key [d] [(:v d) (:a d) (:e d) (:tx d) (:added d)])
+(defn- aevt-key [d] [(:a d) (:e d) (:v d) (:tx d) (:added d)])
+
+(defn- insert-datom
+  [db raw-d full-4?]
+  (let [d (normalize-datom raw-d)
+        a (:a d)
+        spec (get-in db [:schema a])]
+    (when-not spec
+      (reject! :kotobase.schema/unknown-attribute
+               (str "Datom references undeclared attribute " a)
+               {:attribute a :datom (datom->tuple d)}))
+    (let [roles (:index-roles spec)
+          vis (:key-visibility spec)
+          vtype (:value-type spec)
+          mat-avet? (if full-4?
+                      true
+                      (and (contains? roles :avet)
+                           (not= :opaque-unordered vis)))
+          mat-vaet? (if full-4?
+                      true
+                      (and (contains? roles :vaet)
+                           (ref-value-type? vtype)))
+          mat-aevt? (if full-4?
+                      true
+                      (contains? roles :aevt))]
+      (-> db
+          (update :max-tx max (:tx d))
+          (assoc-in [:indexes :eavt (eavt-key d)] d)
+          (cond->
+            mat-avet? (assoc-in [:indexes :avet (avet-key d)] d)
+            mat-vaet? (assoc-in [:indexes :vaet (vaet-key d)] d)
+            mat-aevt? (assoc-in [:indexes :aevt (aevt-key d)] d))))))
+
+(defn transact
+  "Insert a sequence of datoms into DB, materializing only the indexes declared
+  by each attribute's `kotoba/oac/v1` `:index-roles`."
+  [db datoms]
+  (reduce (fn [acc d] (insert-datom acc d false)) db datoms))
+
+(defn build-db
+  "Convenience constructor: build a selective-index DB from SCHEMA and DATOMS."
+  ([schema datoms] (build-db schema datoms {}))
+  ([schema datoms opts]
+   (transact (empty-db schema opts) datoms)))
+
+(defn index-counts
+  "Return exact materialized entry counts per index and total."
+  [db]
+  (let [eavt (count (get-in db [:indexes :eavt]))
+        avet (count (get-in db [:indexes :avet]))
+        vaet (count (get-in db [:indexes :vaet]))
+        aevt (count (get-in db [:indexes :aevt]))]
+    {:eavt eavt
+     :avet avet
+     :vaet vaet
+     :aevt aevt
+     :total-entries (+ eavt avet vaet aevt)}))
+
+;; ---------------------------------------------------------------------------
+;; Temporal visibility & bitemporal resolution
+;; ---------------------------------------------------------------------------
+
+(defn- valid-at-time?
+  [d valid-at]
+  (if (nil? valid-at)
+    true
+    (if-let [{:keys [valid-from valid-to]} (:bitemporal d)]
+      (and (not (neg? (compare-vals valid-at valid-from)))
+           (or (nil? valid-to)
+               (neg? (compare-vals valid-at valid-to))))
+      true)))
+
+(defn- within-tx?
+  [d tx-limit]
+  (if (nil? tx-limit)
+    true
+    (<= (:tx d) tx-limit)))
+
+(defn- resolve-attr-live-datoms
+  "Given all historical datoms for one `[e a]` pair, resolve the live visible
+  datoms at `(tx-limit, valid-at)` according to attribute cardinality."
+  [spec datoms tx-limit valid-at]
+  (let [in-scope (->> datoms
+                      (filter #(and (within-tx? % tx-limit)
+                                    (valid-at-time? % valid-at)))
+                      ;; Process chronological tx order; within same tx, retractions
+                      ;; before assertions so explicit re-assertion wins deterministically
+                      (sort-by (fn [d] [(:tx d) (if (:added d) 1 0) (:v d)])
+                               compare-vals))
+        card (:cardinality spec)]
+    (if (= :cardinality/one card)
+      ;; Single-valued: replay in chronological order.
+      (let [live (reduce
+                  (fn [cur d]
+                    (if (:added d)
+                      d
+                      (if (and cur (= (:v cur) (:v d)))
+                        nil
+                        cur)))
+                  nil
+                  in-scope)]
+        (if live [live] []))
+      ;; Multi-valued: track live datom per value v.
+      (let [by-val (reduce
+                    (fn [acc d]
+                      (if (:added d)
+                        (assoc acc (:v d) d)
+                        (dissoc acc (:v d))))
+                    (sorted-map-by compare-vals)
+                    in-scope)]
+        (vec (vals by-val))))))
+
+(defn as-of-tx
+  "Return a transaction-time view of DB pinned at TX-LIMIT (inclusive)."
+  [db tx-limit]
+  (when-not (and (integer? tx-limit) (not (neg? tx-limit)))
+    (reject! :kotobase.temporal/invalid-tx-limit
+             "as-of-tx requires a non-negative integer tx-limit"
+             {:tx-limit tx-limit}))
+  (assoc db :as-of-tx tx-limit))
+
+(defn as-of-valid
+  "Return a bitemporal view of DB pinned at transaction-time TX-LIMIT (or
+  current DB tx-limit if 2-arity) and valid-time VALID-AT (half-open
+  `[valid-from, valid-to)`)."
+  ([db valid-at]
+   (when (nil? valid-at)
+     (reject! :kotobase.temporal/invalid-valid-time
+              "as-of-valid requires a non-nil valid-at timestamp"
+              {:valid-at valid-at}))
+   (assoc db :as-of-valid valid-at))
+  ([db tx-limit valid-at]
+   (-> db
+       (as-of-tx tx-limit)
+       (as-of-valid valid-at))))
+
+(defn- effective-temporal-bounds
+  [db opts]
+  {:tx-limit (if (contains? opts :as-of-tx) (:as-of-tx opts) (:as-of-tx db))
+   :valid-at (if (contains? opts :as-of-valid) (:as-of-valid opts) (:as-of-valid db))})
+
+(defn- eavt-slice-for-ea
+  [db e a]
+  (let [eavt (get-in db [:indexes :eavt])]
+    (->> (vals eavt)
+         (filter #(and (= e (:e %)) (= a (:a %)))))))
+
+(defn- live-for-ea
+  [db e a tx-limit valid-at]
+  (let [spec (get-in db [:schema a])]
+    (resolve-attr-live-datoms spec (eavt-slice-for-ea db e a) tx-limit valid-at)))
+
+;; ---------------------------------------------------------------------------
+;; Query operations (EAVT point lookup, AVET [lo, hi) range scan, VAET reverse)
+;; ---------------------------------------------------------------------------
+
+(defn point-lookup
+  "Point lookup over authoritative EAVT baseline.
+  Returns live visible datoms for entity E (and optional attribute A),
+  respecting `:as-of-tx` and `:as-of-valid`."
+  ([db e] (point-lookup db e nil {}))
+  ([db e a] (point-lookup db e a {}))
+  ([db e a opts]
+   (let [{:keys [tx-limit valid-at]} (effective-temporal-bounds db opts)
+         eavt (get-in db [:indexes :eavt])
+         matching (->> (vals eavt)
+                       (filter #(and (= e (:e %))
+                                     (or (nil? a) (= a (:a %))))))
+         by-attr (group-by :a matching)]
+     (->> (sort compare-vals (keys by-attr))
+          (mapcat (fn [attr]
+                    (resolve-attr-live-datoms (get-in db [:schema attr])
+                                              (get by-attr attr)
+                                              tx-limit
+                                              valid-at)))
+          vec))))
+
+(defn range-scan
+  "Exact half-open `[lo, hi)` range scan over materialized AVET index for
+  attribute A.
+
+  Fail-closed guards:
+  - Refuses `:opaque-unordered` attributes with
+    `:kotobase.storage/opaque-unordered-range-refused` (via ADL signalling).
+  - Refuses attributes without `:avet` materialized with
+    `:kotobase.index/avet-not-materialized`.
+  - Honors exact half-open `[lo, hi)` bounds (`lo <= v < hi`) and temporal
+    visibility (`:as-of-tx`, `:as-of-valid`)."
+  ([db a lo hi] (range-scan db a lo hi {}))
+  ([db a lo hi opts]
+   (let [spec (get-in db [:schema a])]
+     (when-not spec
+       (reject! :kotobase.schema/unknown-attribute
+                (str "Unknown attribute in range-scan: " a)
+                {:attribute a}))
+     ;; Enforce ADL signalling guard for :opaque-unordered
+     (when (= :opaque-unordered (:key-visibility spec))
+       (adl/assert-operation-allowed!
+        (assoc (:adl db)
+               :comparator :opaque-unordered
+               :key-visibility :opaque-unordered)
+        :range))
+     (when-not (contains? (:index-roles spec) :avet)
+       (reject! :kotobase.index/avet-not-materialized
+                (str "AVET index is not materialized for attribute " a)
+                {:attribute a :index-roles (:index-roles spec)}))
+     (adl/assert-operation-allowed! (:adl db) :range)
+     (let [{:keys [tx-limit valid-at]} (effective-temporal-bounds db opts)
+           avet (get-in db [:indexes :avet])
+           candidates (->> (vals avet)
+                           (filter (fn [d]
+                                     (and (= a (:a d))
+                                          (or (nil? lo) (not (neg? (compare-vals (:v d) lo))))
+                                          (or (nil? hi) (neg? (compare-vals (:v d) hi)))
+                                          (within-tx? d tx-limit)
+                                          (valid-at-time? d valid-at)))))
+           distinct-entities (distinct (map :e candidates))
+           live-in-range (->> distinct-entities
+                              (mapcat #(live-for-ea db % a tx-limit valid-at))
+                              (filter (fn [d]
+                                        (and (or (nil? lo) (not (neg? (compare-vals (:v d) lo))))
+                                             (or (nil? hi) (neg? (compare-vals (:v d) hi))))))
+                              (sort-by (fn [d] [(:v d) (:e d) (:tx d)]) compare-vals)
+                              vec)]
+       live-in-range))))
+
+(defn reverse-ref-lookup
+  "Reverse reference lookup over materialized VAET index for target value/entity
+  TARGET (optionally narrowed to attribute A).
+
+  Refuses when an explicit attribute A does not materialize `:vaet`."
+  ([db target] (reverse-ref-lookup db target nil {}))
+  ([db target a] (reverse-ref-lookup db target a {}))
+  ([db target a opts]
+   (when (some? a)
+     (let [spec (get-in db [:schema a])]
+       (when-not spec
+         (reject! :kotobase.schema/unknown-attribute
+                  (str "Unknown attribute in reverse-ref-lookup: " a)
+                  {:attribute a}))
+       (when-not (contains? (:index-roles spec) :vaet)
+         (reject! :kotobase.index/vaet-not-materialized
+                  (str "VAET index is not materialized for attribute " a)
+                  {:attribute a :index-roles (:index-roles spec)}))))
+   (let [{:keys [tx-limit valid-at]} (effective-temporal-bounds db opts)
+         vaet (get-in db [:indexes :vaet])
+         candidates (->> (vals vaet)
+                         (filter (fn [d]
+                                   (and (= target (:v d))
+                                        (or (nil? a) (= a (:a d)))
+                                        (within-tx? d tx-limit)
+                                        (valid-at-time? d valid-at)))))
+         distinct-ea (distinct (map (juxt :e :a) candidates))]
+     (->> distinct-ea
+          (mapcat (fn [[e attr]]
+                    (filter #(= target (:v %))
+                            (live-for-ea db e attr tx-limit valid-at))))
+          (sort-by (fn [d] [(:a d) (:e d) (:tx d)]) compare-vals)
+          vec))))
+
+(defn attr-scan
+  "Attribute scan over explicitly materialized AEVT index.
+  Refuses fail-closed if attribute A did not declare `:aevt`."
+  ([db a] (attr-scan db a {}))
+  ([db a opts]
+   (let [spec (get-in db [:schema a])]
+     (when-not spec
+       (reject! :kotobase.schema/unknown-attribute
+                (str "Unknown attribute in attr-scan: " a)
+                {:attribute a}))
+     (when-not (contains? (:index-roles spec) :aevt)
+       (reject! :kotobase.index/aevt-not-materialized
+                (str "AEVT index is not materialized for attribute " a)
+                {:attribute a :index-roles (:index-roles spec)}))
+     (let [{:keys [tx-limit valid-at]} (effective-temporal-bounds db opts)
+           aevt (get-in db [:indexes :aevt])
+           candidates (->> (vals aevt)
+                           (filter #(and (= a (:a %))
+                                         (within-tx? % tx-limit)
+                                         (valid-at-time? % valid-at))))
+           distinct-e (distinct (map :e candidates))]
+       (->> distinct-e
+            (mapcat #(live-for-ea db % a tx-limit valid-at))
+            (sort-by (fn [d] [(:e d) (:v d) (:tx d)]) compare-vals)
+            vec)))))
+
+;; ---------------------------------------------------------------------------
+;; Selective vs Full-4-Index deterministic comparison
+;; ---------------------------------------------------------------------------
+
+(defn full-4-index-db
+  "Build a legacy full-4-index baseline (materializing EAVT+AVET+VAET+AEVT for
+  every datom) for deterministic storage/write-amplification comparison."
+  [schema datoms]
+  (let [base (empty-db schema)]
+    (reduce (fn [acc d] (insert-datom acc d true)) base datoms)))
+
+(defn compare-selective-vs-full
+  "Deterministically compare schema-driven selective indexing against legacy
+  full-4-index materialization on the same SCHEMA and DATOMS.
+
+  Returns entry counts, exact entry/write reduction metrics, and verifies
+  point-lookup parity across every entity in the dataset."
+  [schema datoms]
+  (let [sel-db (build-db schema datoms)
+        full-db (full-4-index-db schema datoms)
+        sel-counts (index-counts sel-db)
+        full-counts (index-counts full-db)
+        entities (->> datoms (map (comp :e normalize-datom)) distinct (sort compare-vals) vec)
+        parity? (every? (fn [e]
+                          (= (point-lookup sel-db e)
+                             (point-lookup full-db e)))
+                        entities)
+        full-total (:total-entries full-counts)
+        sel-total (:total-entries sel-counts)
+        saved (- full-total sel-total)
+        ratio (if (pos? full-total)
+                (/ (double saved) (double full-total))
+                0.0)]
+    {:selective sel-counts
+     :full-4-index full-counts
+     :entries-saved saved
+     :reduction-ratio ratio
+     :reduction-pct (* 100.0 ratio)
+     :query-parity? parity?
+     :entity-count (count entities)
+     :datom-count (count datoms)}))

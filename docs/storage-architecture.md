@@ -59,8 +59,34 @@ operation, and Neo4j performance remain explicit open evidence gates.
 ## The physical plane: block → pack → object
 
 The accepted [IPLD/ADL/Selector responsibility contract](adr/2609060000-ipld-adl-selector-car-boundaries.md)
-extends this architecture with selective retrieval and explicit codec migration
-rules. Its unimplemented capabilities remain open gates.
+extends this architecture with versioned ADL signalling, schema-driven selective
+retrieval, and explicit codec migration rules aligned with the
+[`kotoba/oac/v1` Ontology-as-Code SSOT](https://github.com/kotoba-lang/kotoba-lang/blob/main/docs/lang/ontology-as-code.md)
+and the empirical [`KOTOBA-984` IPLD layout boundary](https://github.com/kotoba-lang/kotoba-lang/blob/main/docs/adr/ADR-kotoba-ipld-layout-and-schema-optimization.md):
+
+- **`kotobase.adl-signalling`** (`src/kotobase/adl_signalling.cljk`): canonical
+  versioned ADL descriptor negotiation (`:kotoba.layout.ordered-index/v1`,
+  `:kotoba.layout.column-dag/v1`, `:kotoba.layout.paged-csr/v1`,
+  `:kotoba.layout.row-dag/v1`, `:ipld.fbl/v1`) with fail-closed refusal of
+  unknown versions/formats/budgets and `:opaque-unordered` range scans.
+- **`kotobase.selective-index`** (`src/kotobase/selective_index.cljk`):
+  canonical 5-tuple `[e a v tx added]` and optional `:bitemporal` datoms with
+  `kotoba/oac/v1`-driven selective index materialization (`EAVT` baseline,
+  declared plaintext `AVET` with half-open `[lo, hi)` scan, declared
+  `:ref`/`:cid/*` `VAET`, opt-in `AEVT`) instead of unconditional 4-index write
+  amplification.
+- **`kotobase.commit-evolution`** (`src/kotobase/commit_evolution.cljk`):
+  preserves `kotobase.logical-commit/v1` identity unchanged and extends
+  `kotobase.logical-commit/v2` with monotonic additive `:schema-evolution-chain`
+  verification, CIDv1-only optional additive view roots (`:column-root`,
+  `:csr-root`, `:oac-schema-cid`, `:carv2-hint`), and deterministic
+  `kotobase.merge/v1` Datom conflict resolution.
+
+Service consumers (such as Yataverse `yataverse.ontology.snapshot/v2`) may
+consume these library contracts and view-root conventions over CARv2 `0x0401`
+packs while preserving strict one-way dependency (`ADR-0050`: service → library,
+never the reverse). Native/Wasm qualification of these modules remains an
+explicit open gate.
 
 A block's **identity** is its CID. Where those bytes actually are is a separate
 question, and until 2026-08-16 this design answered it only by default: one

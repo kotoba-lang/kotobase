@@ -313,6 +313,40 @@ the epoch distance. Merge commits change only these things:
   This is still the specification and conformance oracle, not a production
   algorithm.
 
+## Monotonic additive schema evolution & additive view roots: landed 2026-12-15 (`KOTOBA-984`)
+
+`kotobase.commit-evolution` (`src/kotobase/commit_evolution.cljk`) closes the
+monotonic additive schema-evolution gate for `kotobase.logical-commit/v2` while
+leaving `kotobase.logical-commit/v1` canonical bytes and identity untouched
+(pinned by a golden test in `test/kotobase/schema_optimization_test.cljk`):
+
+- **`:schema-evolution-chain`**: verifies monotonic additive transitions along
+  each branch from the merge base and across the merged `kotoba/oac/v1` schema.
+  Permits adding new classes, adding new `:optional` properties, widening
+  `:required` -> `:optional`, adding `:index-roles` (subject to
+  `:opaque-unordered` + `:avet` fail-closed safety), and widening value bounds
+  (`:max-length`, `:allowed-values`). Rejects breaking transitions (changed
+  `:value-type` / `:cardinality` / `:primary-key` / `:key-visibility`, removed
+  classes/attributes/`:index-roles`, newly added `:required` properties, or
+  divergent incompatible branch definitions) fail-closed with
+  `:incompatible-schema-evolution`.
+- **Optional CIDv1-only additive view roots**: `kotobase.logical-commit/v2`
+  admits optional `:column-root`, `:csr-root`, `:oac-schema-cid`, and
+  `:carv2-hint` pointers for `KOTOBA-984` derived views (consumed downstream by
+  services such as Yataverse `snapshot/v2` under `ADR-0050` one-way library
+  boundaries). Every view root is validated as CIDv1-only; CIDv0 strings fail
+  closed with `:car/cidv0-rejected`.
+- **Causal & Datom merge verification**: enforces 2..16 strictly ascending
+  printable-ASCII parents (`:unsorted-parents`, `:fan-in-exceeded`), exact
+  causal height `:epoch = 1 + max(parent epochs)` (`:invalid-epoch`), single
+  shared genesis (`:unrelated-histories`), and deterministic `kotobase.merge/v1`
+  resolution (causal `(epoch, commit-cid)` LWW for `:cardinality/one`,
+  set-union for `:cardinality/many`, retraction-aware observed-remove
+  tombstones with add-wins on concurrent assertion).
+- **Verification**: `bb scripts/verify-schema-optimization.bb` (and standalone
+  Clojure 1.12 JVM) executes `test/kotobase/schema_optimization_test.cljk`
+  (8 tests / 132 assertions, 0 failures).
+
 ## Not decided here / open gates
 
 - Bounded or incremental merge from a trusted checkpoint/snapshot state at
@@ -327,11 +361,11 @@ the epoch distance. Merge commits change only these things:
   CID-identical trees for equal Datom sets.
 - Transport and discovery of sibling heads (gossip, IPNS, DNSLink): these are
   availability only and never truth.
-- Merges across schema changes, including histories whose ancestors carry a
-  different `:schema-root` (currently rejected). Also transaction functions
-  that read state (`:db.fn/cas` intent across branches),
+- Non-monotonic / breaking schema migrations (explicit migration attestations),
+  transaction functions that read state (`:db.fn/cas` intent across branches),
   tuple/composite uniqueness, and `:db.unique/identity` upsert (entity merge)
-  across branches.
+  across branches. (Monotonic additive schema evolution across branches is
+  now implemented in `kotobase.commit-evolution`.)
 - Proving the ancestry of a merge's non-path parents to a frontier client
   (currently bounded by `:max-epoch-skip` and left to `verify-merge` over the
   fetched closure).

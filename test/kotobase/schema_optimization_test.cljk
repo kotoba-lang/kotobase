@@ -1,0 +1,789 @@
+(ns kotobase.schema-optimization-test
+  "Comprehensive portable test suite for Track 1 (KOTOBA-984 / ADR-2609060000 /
+  ADR-2610101200 / ADR-0050):
+  - `kotobase.adl-signalling`: versioned ADL descriptor validation, negotiation,
+    and fail-closed `:opaque-unordered` range refusal.
+  - `kotobase.selective-index`: `kotoba/oac/v1` selective index materialization,
+    canonical 5-tuple datoms `[e a v tx added]`, half-open `[lo, hi)` AVET range
+    scans, VAET reverse lookups, `as-of-tx` / `as-of-valid` bitemporal queries,
+    and deterministic selective-vs-full-4-index entry reduction.
+  - `kotobase.commit-evolution`: `kotobase.logical-commit/v1` golden stability,
+    `kotobase.logical-commit/v2` monotonic additive `:schema-evolution-chain`,
+    CIDv1-only additive view roots, deterministic Datom conflict resolution, and
+    fail-closed negative controls.
+
+  Every negative control asserts the exact refusal keyword literal (never merely
+  that an exception was thrown)."
+  (:require [clojure.test :refer [deftest is testing]]
+            [kotobase.adl-signalling :as adl]
+            [kotobase.selective-index :as sidx]
+            [kotobase.commit-evolution :as ce]))
+
+(defn- reason-of [f]
+  (try
+    (f)
+    ::no-error
+    (catch clojure.lang.ExceptionInfo e
+      (:type (ex-data e)))))
+
+;; ============================================================================
+;; 1. Versioned ADL Signalling (ADR-2609060000 Rollout #1)
+;; ============================================================================
+
+(def sample-ordered-descriptor
+  {:format :kotoba.layout.ordered-index/v1
+   :schema "kotoba/oac/v1"
+   :adl-version 1
+   :page-size 128
+   :root-mode :single-root
+   :comparator :lexicographic-utf8
+   :compression :none
+   :hash-alg :sha2-256})
+
+(deftest adl-signalling-positive-negotiation-and-operations
+  (testing "all 5 negotiated codecs/layouts validate cleanly"
+    (doseq [[fmt ps cmp op]
+            [[:kotoba.layout.ordered-index/v1 128 :lexicographic-utf8 :range]
+             [:kotoba.layout.column-dag/v1    512 :numeric-le         :scan-column]
+             [:kotoba.layout.paged-csr/v1     512 :fixed-byte-order   :traverse-csr]
+             [:kotoba.layout.row-dag/v1       64  :canonical-edn      :point-get]
+             [:ipld.fbl/v1                    64  :fixed-byte-order   :read-bytes]]]
+      (let [desc (adl/descriptor {:format fmt
+                                  :schema "kotoba/oac/v1"
+                                  :adl-version 1
+                                  :page-size ps
+                                  :root-mode :sharded-root
+                                  :comparator cmp
+                                  :compression :zstd
+                                  :hash-alg :blake3
+                                  :budget {:max-blocks 4096 :max-bytes 1048576}})]
+        (is (= fmt (:format desc)))
+        (is (= :half-open (:bounds desc)))
+        (is (= :ordered-plaintext (:key-visibility desc)))
+        (is (:allowed? (adl/assert-operation-allowed! desc op))))))
+
+  (testing "opaque-unordered allows :point-get while keeping explicit visibility"
+    (let [opaque-desc (adl/descriptor (assoc sample-ordered-descriptor
+                                             :comparator :opaque-unordered))]
+      (is (true? (adl/opaque-unordered? opaque-desc)))
+      (is (= :opaque-unordered (:key-visibility opaque-desc)))
+      (is (:allowed? (adl/assert-operation-allowed! opaque-desc :point-get)))))
+
+  (testing "negotiate selects first mutually supported descriptor"
+    (let [col-desc (assoc sample-ordered-descriptor
+                          :format :kotoba.layout.column-dag/v1
+                          :page-size 256
+                          :compression :zstd)
+          res (adl/negotiate {:adl-versions #{1}
+                              :formats #{:kotoba.layout.column-dag/v1}
+                              :compressions #{:none :zstd}
+                              :hash-algs #{:sha2-256}}
+                             [sample-ordered-descriptor col-desc])]
+      (is (true? (:negotiated? res)))
+      (is (= :kotoba.layout.column-dag/v1 (get-in res [:descriptor :format])))))
+
+  (testing "canonical descriptor EDN is deterministic regardless of key insertion order"
+    (let [d1 (adl/canonical-descriptor-edn sample-ordered-descriptor)
+          d2 (adl/canonical-descriptor-edn
+              (into {} (reverse (seq sample-ordered-descriptor))))]
+      (is (= d1 d2)))))
+
+(deftest adl-signalling-fail-closed-negative-controls
+  (testing "unknown :adl-version refused with :kotobase.adl/unsupported-version"
+    (is (= :kotobase.adl/unsupported-version
+           (reason-of #(adl/descriptor (assoc sample-ordered-descriptor :adl-version 2)))))
+    (is (= :kotobase.adl/unsupported-version
+           (reason-of #(adl/descriptor (dissoc sample-ordered-descriptor :adl-version))))))
+
+  (testing "unknown :format refused with :kotobase.adl/unknown-format"
+    (is (= :kotobase.adl/unknown-format
+           (reason-of #(adl/descriptor (assoc sample-ordered-descriptor :format :unknown.layout/v9))))))
+
+  (testing "missing/invalid :comparator refused with :kotobase.adl/invalid-comparator"
+    (is (= :kotobase.adl/invalid-comparator
+           (reason-of #(adl/descriptor (dissoc sample-ordered-descriptor :comparator)))))
+    (is (= :kotobase.adl/invalid-comparator
+           (reason-of #(adl/descriptor (assoc sample-ordered-descriptor :comparator :mystery-order)))))
+    (is (= :kotobase.adl/invalid-comparator
+           (reason-of #(adl/descriptor (assoc sample-ordered-descriptor
+                                              :comparator :lexicographic-utf8
+                                              :key-visibility :opaque-unordered))))))
+
+  (testing "range scans (:seek, :prefix, :range) over :opaque-unordered refused fail-closed"
+    (let [opaque-desc (adl/descriptor (assoc sample-ordered-descriptor
+                                             :comparator :opaque-unordered))]
+      (doseq [op [:seek :prefix :range]]
+        (is (= :kotobase.storage/opaque-unordered-range-refused
+               (reason-of #(adl/assert-operation-allowed! opaque-desc op)))))))
+
+  (testing "invalid :root-mode or out-of-budget :page-size refused with :kotobase.adl/invalid-budget"
+    (is (= :kotobase.adl/invalid-budget
+           (reason-of #(adl/descriptor (assoc sample-ordered-descriptor :root-mode :unbounded-root)))))
+    (is (= :kotobase.adl/invalid-budget
+           (reason-of #(adl/descriptor (assoc sample-ordered-descriptor :page-size 4)))))
+    (is (= :kotobase.adl/invalid-budget
+           (reason-of #(adl/descriptor (assoc sample-ordered-descriptor :page-size 999999)))))
+    (is (= :kotobase.adl/invalid-budget
+           (reason-of #(adl/descriptor (assoc sample-ordered-descriptor :budget {:max-blocks 0}))))))
+
+  (testing "negotiation refusals on incompatible client capabilities"
+    (is (= :kotobase.adl/unsupported-version
+           (reason-of #(adl/negotiate {:adl-versions #{99}} sample-ordered-descriptor))))
+    (is (= :kotobase.adl/unknown-format
+           (reason-of #(adl/negotiate {:formats #{:ipld.fbl/v1}} sample-ordered-descriptor))))
+    (is (= :kotobase.adl/negotiation-failed
+           (reason-of #(adl/negotiate {:hash-algs #{:blake3}} [sample-ordered-descriptor]))))))
+
+;; ============================================================================
+;; 2. Schema-Driven Selective Datom Indexing & Temporal Datoms
+;; ============================================================================
+
+(def oac-ledger-schema
+  {:ledger/amount     {:value-type :kotoba/Decimal128
+                       :cardinality :one
+                       :index-roles #{:eavt :avet}
+                       :key-visibility :ordered-plaintext
+                       :storage-tier :columnar-arrow
+                       :temporal-mode :bitemporal}
+   :ledger/embedding  {:value-type :kotoba/Vector
+                       :cardinality :zero-or-one
+                       :index-roles #{:eavt}
+                       :storage-tier :external-fbl
+                       :temporal-mode :tx-only}
+   :ledger/secret-tag {:value-type :kotoba/Bytes
+                       :cardinality :zero-or-one
+                       :index-roles #{:eavt}
+                       :key-visibility :opaque-unordered
+                       :storage-tier :inline-datom
+                       :temporal-mode :tx-only}
+   :ledger/parent     {:value-type :cid/data-root
+                       :cardinality :many
+                       :index-roles #{:eavt :vaet}
+                       :storage-tier :paged-csr
+                       :temporal-mode :tx-only}
+   :ledger/category   {:value-type :kotoba/String
+                       :cardinality :one
+                       :index-roles #{:eavt :aevt}
+                       :key-visibility :ordered-plaintext
+                       :storage-tier :inline-datom
+                       :temporal-mode :tx-only}})
+
+(deftest selective-index-materialization-and-queries
+  (let [cid-root "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        datoms [[:e1 :ledger/amount 100 1 true {:valid-from "2026-01-01" :valid-to "2026-06-01"}]
+                [:e1 :ledger/amount 200 2 true {:valid-from "2026-06-01" :valid-to nil}]
+                ;; Retroactive correction at tx 3 for the H1 2026 valid interval
+                [:e1 :ledger/amount 150 3 true {:valid-from "2026-01-01" :valid-to "2026-06-01"}]
+                [:e1 :ledger/embedding [0.1 0.2 0.3] 1 true]
+                [:e1 :ledger/secret-tag "hmac-deadbeef" 1 true]
+                [:e1 :ledger/parent cid-root 1 true]
+                [:e1 :ledger/category "settlement" 1 true]
+                [:e2 :ledger/amount 150 1 true {:valid-from "2026-01-01" :valid-to nil}]
+                [:e2 :ledger/amount 250 2 true {:valid-from "2026-01-01" :valid-to nil}]
+                [:e2 :ledger/parent cid-root 1 true]
+                [:e2 :ledger/parent cid-root 3 false]
+                [:e2 :ledger/category "custody" 1 true]
+                [:e3 :ledger/amount 300 1 true {:valid-from "2026-01-01" :valid-to nil}]
+                ;; Retract e3 amount at tx 2
+                [:e3 :ledger/amount 300 2 false {:valid-from "2026-01-01" :valid-to nil}]]
+        db (sidx/build-db oac-ledger-schema datoms)
+        counts (sidx/index-counts db)]
+
+    (testing "EAVT is authoritative baseline; AVET/VAET/AEVT materialize strictly per :index-roles"
+      (is (= 14 (:eavt counts)))
+      ;; Only :ledger/amount (7 datoms) has :avet
+      (is (= 7 (:avet counts)))
+      ;; Only :ledger/parent (3 datoms: 2 asserts + 1 retract) has :vaet
+      (is (= 3 (:vaet counts)))
+      ;; Only :ledger/category (2 datoms) has :aevt
+      (is (= 2 (:aevt counts))))
+
+    (testing "exact half-open [lo, hi) range scan on AVET"
+      ;; Current live amounts (valid-at nil -> latest tx per entity):
+      ;; :e1 -> 150 (tx 3), :e2 -> 250 (tx 2), :e3 -> retracted
+      (let [r1 (sidx/range-scan db :ledger/amount 150 250)]
+        (is (= [[:e1 150]] (mapv (juxt :e :v) r1))
+            "lo=150 is included, hi=250 is strictly excluded (half-open)"))
+      (let [r2 (sidx/range-scan db :ledger/amount 150 251)]
+        (is (= [[:e1 150] [:e2 250]] (mapv (juxt :e :v) r2)))))
+
+    (testing "point lookup on EAVT and reverse ref lookup on VAET (with tx retraction) and explicit AEVT attr-scan"
+      (is (= [[:e1 :ledger/secret-tag "hmac-deadbeef"]]
+             (mapv (juxt :e :a :v) (sidx/point-lookup db :e1 :ledger/secret-tag))))
+      ;; At current tx (3), :e2 retracted its ref to cid-root, so only :e1 remains live
+      (is (= [:e1]
+             (mapv :e (sidx/reverse-ref-lookup db cid-root :ledger/parent))))
+      ;; At as-of-tx 2, both :e1 and :e2 referenced cid-root
+      (is (= [:e1 :e2]
+             (mapv :e (sidx/reverse-ref-lookup (sidx/as-of-tx db 2) cid-root :ledger/parent))))
+      (is (= [[:e1 "settlement"] [:e2 "custody"]]
+             (mapv (juxt :e :v) (sidx/attr-scan db :ledger/category)))))
+
+    (testing "as-of-tx transaction-time queries"
+      (let [db-tx1 (sidx/as-of-tx db 1)]
+        (is (= [[:e1 100] [:e2 150] [:e3 300]]
+               (mapv (juxt :e :v) (sidx/range-scan db-tx1 :ledger/amount 100 301))))
+        (is (= [300] (mapv :v (sidx/point-lookup db-tx1 :e3 :ledger/amount)))))
+      (let [db-tx2 (sidx/as-of-tx db 2)]
+        (is (= [] (sidx/point-lookup db-tx2 :e3 :ledger/amount)))))
+
+    (testing "as-of-valid bitemporal queries (valid-time slicing + retroactive correction)"
+      ;; As known at tx 2, for valid time 2026-03-15 -> H1 value was 100
+      (is (= [100]
+             (mapv :v (sidx/point-lookup (sidx/as-of-valid db 2 "2026-03-15")
+                                         :e1 :ledger/amount))))
+      ;; As known at tx 3, for valid time 2026-03-15 -> retroactively corrected to 150
+      (is (= [150]
+             (mapv :v (sidx/point-lookup (sidx/as-of-valid db 3 "2026-03-15")
+                                         :e1 :ledger/amount))))
+      ;; For valid time 2026-07-01 (H2, half-open boundary 2026-06-01 excluded from H1) -> 200
+      (is (= [200]
+             (mapv :v (sidx/point-lookup (sidx/as-of-valid db 3 "2026-07-01")
+                                         :e1 :ledger/amount))))
+      ;; Exact boundary 2026-06-01 belongs to H2 [2026-06-01, +inf), not H1 [2026-01-01, 2026-06-01)
+      (is (= [200]
+             (mapv :v (sidx/point-lookup (sidx/as-of-valid db 3 "2026-06-01")
+                                         :e1 :ledger/amount)))))
+
+    (testing "deterministic comparison shows significant selective-index entry reduction with full parity"
+      (let [cmp (sidx/compare-selective-vs-full oac-ledger-schema datoms)]
+        (is (true? (:query-parity? cmp)))
+        (is (= 56 (get-in cmp [:full-4-index :total-entries])))
+        (is (= 26 (get-in cmp [:selective :total-entries])))
+        (is (= 30 (:entries-saved cmp)))
+        (is (> (:reduction-pct cmp) 50.0))))))
+
+(deftest selective-index-fail-closed-negative-controls
+  (testing "schema declaring :opaque-unordered + :avet fails closed with exact conflict"
+    (is (= :kotobase.schema/opaque-unordered-avet-conflict
+           (reason-of #(sidx/validate-schema!
+                        {:secret/token {:value-type :kotoba/Bytes
+                                        :index-roles #{:eavt :avet}
+                                        :key-visibility :opaque-unordered}})))))
+
+  (testing "range-scan over :opaque-unordered attribute refused fail-closed"
+    (let [db (sidx/build-db oac-ledger-schema [[:e1 :ledger/secret-tag "hmac-1" 1 true]])]
+      (is (= :kotobase.storage/opaque-unordered-range-refused
+             (reason-of #(sidx/range-scan db :ledger/secret-tag "a" "z"))))))
+
+  (testing "range-scan / reverse-ref / attr-scan refuse when index role was not materialized"
+    (let [db (sidx/build-db oac-ledger-schema [[:e1 :ledger/embedding [1.0] 1 true]])]
+      (is (= :kotobase.index/avet-not-materialized
+             (reason-of #(sidx/range-scan db :ledger/embedding [0.0] [2.0]))))
+      (is (= :kotobase.index/vaet-not-materialized
+             (reason-of #(sidx/reverse-ref-lookup db [1.0] :ledger/embedding))))
+      (is (= :kotobase.index/aevt-not-materialized
+             (reason-of #(sidx/attr-scan db :ledger/embedding))))))
+
+  (testing "non-ref attribute declaring :vaet fails closed"
+    (is (= :kotobase.schema/vaet-requires-ref-type
+           (reason-of #(sidx/validate-schema!
+                        {:doc/title {:value-type :kotoba/String
+                                     :index-roles #{:eavt :vaet}}})))))
+
+  (testing "invalid bitemporal interval (valid-to <= valid-from) fails closed"
+    (is (= :kotobase.temporal/invalid-valid-interval
+           (reason-of #(sidx/datom :e1 :ledger/amount 10 1 true
+                                   {:valid-from "2026-06-01" :valid-to "2026-06-01"}))))
+    (is (= :kotobase.temporal/invalid-valid-interval
+           (reason-of #(sidx/datom :e1 :ledger/amount 10 1 true
+                                   {:valid-from "2026-06-01" :valid-to "2026-01-01"}))))))
+
+;; ============================================================================
+;; 3. kotobase.logical-commit/v1 Preservation & v2 Additive Schema Evolution
+;; ============================================================================
+
+(def base-schema-v0
+  {:schema/version "kotoba/oac/v1"
+   :classes {:ledger/Account {:primary-key :account/id
+                              :required #{:account/id :account/status}
+                              :optional #{:account/label}}}
+   :attributes {:account/id     {:value-type :kotoba/String
+                                 :cardinality :one
+                                 :index-roles #{:eavt :avet}
+                                 :key-visibility :ordered-plaintext}
+                :account/status {:value-type :kotoba/String
+                                 :cardinality :one
+                                 :index-roles #{:eavt}
+                                 :max-length 32
+                                 :allowed-values #{"active" "frozen"}}
+                :account/label  {:value-type :kotoba/String
+                                 :cardinality :one
+                                 :index-roles #{:eavt}}
+                :account/tags   {:value-type :kotoba/String
+                                 :cardinality :many
+                                 :index-roles #{:eavt}}}})
+
+(def cid-model-root "bafyreimodelcontractrootaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+(def cid-adm-root   "bafyreiadmissionpolicyrootaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+(def cid-col-root   "bafyreicolumnviewrootaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+(def cid-csr-root   "bafyreicsrviewrootaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+(def cid-oac-root   "bafyreioacschemacidaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+(def cid-carv2-hint "bafkreicarv2packhintaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+(def cidv0-sample   "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG")
+
+(deftest logical-commit-v1-golden-stability
+  (let [fixed-v1 {:format ce/format-v1
+                  :database-id "kotobase-golden-db"
+                  :parents []
+                  :epoch 0
+                  :tx-root "bafyreitxrootgolden0000000000000000000000000000000000000000"
+                  :logical-checkpoint-root "bafyreickptrootgolden0000000000000000000000000000000000000"
+                  :schema-root "bafyreischemarootgolden00000000000000000000000000000000000"
+                  :model-contract-root cid-model-root
+                  :admission-policy-root cid-adm-root}
+        {:keys [commit cid]} (ce/make-v1-commit fixed-v1)
+        canonical (ce/canonical-commit-edn commit)
+        digest (ce/sha256-hex canonical)]
+    (is (= ce/format-v1 (:format commit)))
+    (is (.startsWith ^String cid "bafyrei"))
+    (is (= 59 (count cid)))
+    ;; Re-encoding produces bit-identical canonical EDN, SHA-256, and CID
+    (is (= canonical (ce/canonical-commit-edn fixed-v1)))
+    (is (= digest (ce/sha256-hex (ce/canonical-commit-edn fixed-v1))))
+    (is (= cid (ce/commit-cid fixed-v1)))
+    ;; Pinned v1 golden canonical bytes check (never changes across v2 additions)
+    (is (= (str "{:admission-policy-root \"" cid-adm-root "\", "
+                ":database-id \"kotobase-golden-db\", "
+                ":epoch 0, "
+                ":format \"kotobase.logical-commit/v1\", "
+                ":logical-checkpoint-root \"bafyreickptrootgolden0000000000000000000000000000000000000\", "
+                ":model-contract-root \"" cid-model-root "\", "
+                ":parents [], "
+                ":schema-root \"bafyreischemarootgolden00000000000000000000000000000000000\", "
+                ":tx-root \"bafyreitxrootgolden0000000000000000000000000000000000000000\"}")
+           canonical))))
+
+(deftest logical-commit-v2-additive-schema-evolution-and-datom-merge
+  (let [s0 base-schema-v0
+        s0-cid (ce/schema-cid s0)
+        ;; Branch A evolves schema: adds new class :ledger/AuditNote, new optional
+        ;; property :account/memo, widens :max-length 32->64 and :allowed-values
+        s1 (-> s0
+               (assoc-in [:classes :ledger/AuditNote]
+                         {:primary-key :note/id :required #{:note/id} :optional #{:note/body}})
+               (update-in [:classes :ledger/Account :optional] conj :account/memo)
+               (assoc-in [:attributes :account/memo]
+                         {:value-type :kotoba/String :cardinality :one :index-roles #{:eavt}})
+               (assoc-in [:attributes :note/id]
+                         {:value-type :kotoba/String :cardinality :one :index-roles #{:eavt :avet}})
+               (assoc-in [:attributes :note/body]
+                         {:value-type :kotoba/String :cardinality :one :index-roles #{:eavt}})
+               (assoc-in [:attributes :account/status :max-length] 64)
+               (update-in [:attributes :account/status :allowed-values] conj "archived"))
+        s1-cid (ce/schema-cid s1)
+        ;; Branch B evolves schema: adds :avet index role to :account/label,
+        ;; relaxes :account/status from :required -> :optional (widening),
+        ;; adds new optional property :account/region
+        s2 (-> s0
+               (update-in [:classes :ledger/Account :required] disj :account/status)
+               (update-in [:classes :ledger/Account :optional] into [:account/status :account/region])
+               (update-in [:attributes :account/label :index-roles] conj :avet)
+               (assoc-in [:attributes :account/region]
+                         {:value-type :kotoba/String :cardinality :one :index-roles #{:eavt :avet}}))
+        s2-cid (ce/schema-cid s2)
+
+        schema-store {s0-cid s0 s1-cid s1 s2-cid s2}
+
+        ;; Genesis commit G (epoch 0)
+        g-tx [[:acc-1 :account/id "ACC-1" true]
+              [:acc-1 :account/status "active" true]
+              [:acc-1 :account/label "Genesis Label" true]
+              [:acc-1 :account/tags "tier-1" true]
+              [:acc-1 :account/tags "legacy" true]]
+        g (ce/make-v1-commit {:database-id "db-main"
+                              :parents []
+                              :epoch 0
+                              :tx-root (ce/compute-cidv1 :dag-cbor g-tx)
+                              :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor g-tx)
+                              :schema-root s0-cid
+                              :model-contract-root cid-model-root
+                              :admission-policy-root cid-adm-root
+                              :tx-datoms g-tx})
+
+        ;; Branch A: epoch 1 -> epoch 2 (higher causal epoch for LWW!)
+        a1-tx [[:acc-1 :account/label "Branch A v1" true]
+               [:acc-1 :account/tags "legacy" false] ;; tombstone removes observed "legacy"
+               [:acc-1 :account/tags "branch-a" true]]
+        a1 (ce/make-v1-commit {:database-id "db-main"
+                               :parents [(:cid g)]
+                               :epoch 1
+                               :tx-root (ce/compute-cidv1 :dag-cbor a1-tx)
+                               :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor a1-tx)
+                               :schema-root s1-cid
+                               :model-contract-root cid-model-root
+                               :admission-policy-root cid-adm-root
+                               :tx-datoms a1-tx})
+
+        a2-tx [[:acc-1 :account/label "Branch A Final" true]
+               [:acc-1 :account/memo "Audited" true]]
+        a2 (ce/make-v1-commit {:database-id "db-main"
+                               :parents [(:cid a1)]
+                               :epoch 2
+                               :tx-root (ce/compute-cidv1 :dag-cbor a2-tx)
+                               :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor a2-tx)
+                               :schema-root s1-cid
+                               :model-contract-root cid-model-root
+                               :admission-policy-root cid-adm-root
+                               :tx-datoms a2-tx})
+
+        ;; Branch B: epoch 1 (concurrent with A1/A2)
+        b1-tx [[:acc-1 :account/label "Branch B Concurrent" true] ;; loses LWW to epoch 2
+               [:acc-1 :account/tags "branch-b" true]
+               [:acc-1 :account/region "jp-east" true]
+               [:acc-1 :account/status "active" false]]          ;; retracts observed base status
+        b1 (ce/make-v1-commit {:database-id "db-main"
+                               :parents [(:cid g)]
+                               :epoch 1
+                               :tx-root (ce/compute-cidv1 :dag-cbor b1-tx)
+                               :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor b1-tx)
+                               :schema-root s2-cid
+                               :model-contract-root cid-model-root
+                               :admission-policy-root cid-adm-root
+                               :tx-datoms b1-tx})
+
+        commit-store {(:cid g) (:commit g)
+                      (:cid a1) (:commit a1)
+                      (:cid a2) (:commit a2)
+                      (:cid b1) (:commit b1)}
+
+        views {:column-root cid-col-root
+               :csr-root cid-csr-root
+               :oac-schema-cid cid-oac-root
+               :carv2-hint cid-carv2-hint}
+
+        m-ab (ce/merge-commits [(:cid a2) (:cid b1)] commit-store schema-store {:view-roots views})
+        m-ba (ce/merge-commits [(:cid b1) (:cid a2)] commit-store schema-store {:view-roots views})]
+
+    (testing "merge is commutative: merge(A, B) == merge(B, A) byte-for-byte"
+      (is (= :merged (:status m-ab)))
+      (is (= (:cid m-ab) (:cid m-ba)))
+      (is (= (ce/canonical-commit-edn (:commit m-ab))
+             (ce/canonical-commit-edn (:commit m-ba)))))
+
+    (testing "v2 commit fields, causal epoch, ascending parents, and additive view roots"
+      (let [c (:commit m-ab)]
+        (is (= ce/format-v2 (:format c)))
+        (is (= ce/merge-policy-v1 (:merge-policy c)))
+        (is (= 3 (:epoch c)) "1 + max(2, 1) = 3")
+        (is (= (ce/canonical-parents [(:cid a2) (:cid b1)]) (:parents c)))
+        (is (= cid-col-root (:column-root c)))
+        (is (= cid-csr-root (:csr-root c)))
+        (is (= cid-oac-root (:oac-schema-cid c)))
+        (is (= cid-carv2-hint (:carv2-hint c)))))
+
+    (testing "merged schema preserves base and combines monotonic additive changes from both branches"
+      (let [ms (:merged-schema m-ab)]
+        (is (contains? (:classes ms) :ledger/AuditNote))
+        (is (contains? (get-in ms [:classes :ledger/Account :optional]) :account/memo))
+        (is (contains? (get-in ms [:classes :ledger/Account :optional]) :account/region))
+        (is (contains? (get-in ms [:classes :ledger/Account :optional]) :account/status))
+        (is (not (contains? (get-in ms [:classes :ledger/Account :required]) :account/status)))
+        (is (= #{:eavt :avet} (get-in ms [:attributes :account/label :index-roles])))
+        (is (= 64 (get-in ms [:attributes :account/status :max-length])))
+        (is (contains? (get-in ms [:attributes :account/status :allowed-values]) "archived"))))
+
+    (testing "deterministic Datom resolution: LWW for :one, set-union for :many, tombstones honored"
+      (let [vis-by-a (group-by :a (:visible-datoms m-ab))]
+        ;; :cardinality/one LWW: epoch 2 ("Branch A Final") beats epoch 1 ("Branch B Concurrent")
+        (is (= ["Branch A Final"] (mapv :v (get vis-by-a :account/label))))
+        ;; Loser explicitly retracted in resolution-tx
+        (is (some #(and (= :retract (:op %))
+                        (= :account/label (:a %))
+                        (= "Branch B Concurrent" (:v %)))
+                  (:resolution-tx m-ab)))
+        ;; :cardinality/many set-union with observed-remove: "legacy" retracted by A1,
+        ;; "tier-1" kept, "branch-a" and "branch-b" unioned!
+        (is (= #{"tier-1" "branch-a" "branch-b"}
+               (set (map :v (get vis-by-a :account/tags)))))
+        ;; Retraction-aware tombstone: B1 retracted observed genesis :account/status "active"
+        (is (nil? (get vis-by-a :account/status)))
+        ;; Disjoint additive fields from both branches preserved
+        (is (= ["Audited"] (mapv :v (get vis-by-a :account/memo))))
+        (is (= ["jp-east"] (mapv :v (get vis-by-a :account/region))))))
+
+    (testing "verify-merge! validates and reproduces the exact merge CID"
+      (let [full-commits (assoc commit-store (:cid m-ab) (:commit m-ab))
+            full-schemas (assoc schema-store (:merged-schema-cid m-ab) (:merged-schema m-ab))
+            v (ce/verify-merge! (:cid m-ab) full-commits full-schemas)]
+        (is (true? (:verified? v)))
+        (is (= (:cid m-ab) (:cid v)))))
+
+    (testing "fast-forward when merging an ancestor with its descendant"
+      (let [ff (ce/merge-commits [(:cid a2) (:cid g)] commit-store schema-store)]
+        (is (= :fast-forward (:status ff)))
+        (is (= (:cid a2) (:commit-cid ff)))))))
+
+(deftest commit-evolution-concurrent-retraction-add-wins
+  (let [s0-cid (ce/schema-cid base-schema-v0)
+        schema-store {s0-cid base-schema-v0}
+        g-tx [[:acc-2 :account/tags "alpha" true]]
+        g (ce/make-v1-commit {:database-id "db-or"
+                              :parents []
+                              :epoch 0
+                              :tx-root (ce/compute-cidv1 :dag-cbor g-tx)
+                              :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor g-tx)
+                              :schema-root s0-cid
+                              :model-contract-root cid-model-root
+                              :admission-policy-root cid-adm-root
+                              :tx-datoms g-tx})
+        ;; Branch A retracts "alpha"; Branch B concurrently re-asserts "alpha"
+        a1-tx [[:acc-2 :account/tags "alpha" false]]
+        a1 (ce/make-v1-commit {:database-id "db-or"
+                               :parents [(:cid g)]
+                               :epoch 1
+                               :tx-root (ce/compute-cidv1 :dag-cbor a1-tx)
+                               :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor a1-tx)
+                               :schema-root s0-cid
+                               :model-contract-root cid-model-root
+                               :admission-policy-root cid-adm-root
+                               :tx-datoms a1-tx})
+        b1-tx [[:acc-2 :account/tags "alpha" true]]
+        b1 (ce/make-v1-commit {:database-id "db-or"
+                               :parents [(:cid g)]
+                               :epoch 1
+                               :tx-root (ce/compute-cidv1 :dag-cbor b1-tx)
+                               :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor b1-tx)
+                               :schema-root s0-cid
+                               :model-contract-root cid-model-root
+                               :admission-policy-root cid-adm-root
+                               :tx-datoms b1-tx})
+        store {(:cid g) (:commit g) (:cid a1) (:commit a1) (:cid b1) (:commit b1)}
+        merged (ce/merge-commits [(:cid a1) (:cid b1)] store schema-store)]
+    (is (= ["alpha"] (mapv :v (:visible-datoms merged))))
+    (is (some #(and (= :assert (:op %))
+                    (= :add-wins (:reason %))
+                    (= "alpha" (:v %)))
+              (:resolution-tx merged)))))
+
+(deftest commit-evolution-fail-closed-negative-controls
+  (testing "breaking schema changes rejected with :incompatible-schema-evolution"
+    ;; 1. Changing existing attribute value-type
+    (is (= :incompatible-schema-evolution
+           (reason-of #(ce/check-additive-transition!
+                        base-schema-v0
+                        (assoc-in base-schema-v0 [:attributes :account/label :value-type] :kotoba/I64)))))
+    ;; 2. Changing class primary-key
+    (is (= :incompatible-schema-evolution
+           (reason-of #(ce/check-additive-transition!
+                        base-schema-v0
+                        (assoc-in base-schema-v0 [:classes :ledger/Account :primary-key] :account/label)))))
+    ;; 3. Adding a new :required property to an existing class
+    (is (= :incompatible-schema-evolution
+           (reason-of #(ce/check-additive-transition!
+                        base-schema-v0
+                        (update-in base-schema-v0 [:classes :ledger/Account :required] conj :account/new-req)))))
+    ;; 4. Dropping an existing :index-role
+    (is (= :incompatible-schema-evolution
+           (reason-of #(ce/check-additive-transition!
+                        base-schema-v0
+                        (assoc-in base-schema-v0 [:attributes :account/id :index-roles] #{:eavt})))))
+    ;; 5. Narrowing :max-length
+    (is (= :incompatible-schema-evolution
+           (reason-of #(ce/check-additive-transition!
+                        base-schema-v0
+                        (assoc-in base-schema-v0 [:attributes :account/status :max-length] 16)))))
+    ;; 6. Divergent branches adding same attribute with conflicting value-type
+    (let [sa (assoc-in base-schema-v0 [:attributes :account/score]
+                       {:value-type :kotoba/I64 :cardinality :one :index-roles #{:eavt}})
+          sb (assoc-in base-schema-v0 [:attributes :account/score]
+                       {:value-type :kotoba/String :cardinality :one :index-roles #{:eavt}})]
+      (is (= :incompatible-schema-evolution
+             (reason-of #(ce/merge-schemas! base-schema-v0 [sa sb]))))))
+
+  (testing "forged epoch rejected with :invalid-epoch"
+    (let [s0-cid (ce/schema-cid base-schema-v0)
+          bad-genesis {:format ce/format-v1
+                       :database-id "db-bad"
+                       :parents []
+                       :epoch 99
+                       :tx-root cid-col-root
+                       :logical-checkpoint-root cid-csr-root
+                       :schema-root s0-cid
+                       :model-contract-root cid-model-root
+                       :admission-policy-root cid-adm-root}]
+      (is (= :invalid-epoch (reason-of #(ce/validate-commit-structure! bad-genesis)))))
+
+    ;; Forged child epoch (parent epoch 0, child claims epoch 5 instead of 1)
+    (let [s0-cid (ce/schema-cid base-schema-v0)
+          g (ce/make-v1-commit {:database-id "db-epoch"
+                                :parents []
+                                :epoch 0
+                                :tx-root cid-col-root
+                                :logical-checkpoint-root cid-csr-root
+                                :schema-root s0-cid
+                                :model-contract-root cid-model-root
+                                :admission-policy-root cid-adm-root})
+          forged (ce/make-v1-commit {:database-id "db-epoch"
+                                     :parents [(:cid g)]
+                                     :epoch 5
+                                     :tx-root cid-col-root
+                                     :logical-checkpoint-root cid-csr-root
+                                     :schema-root s0-cid
+                                     :model-contract-root cid-model-root
+                                     :admission-policy-root cid-adm-root})
+          store {(:cid g) (:commit g) (:cid forged) (:commit forged)}]
+      (is (= :invalid-epoch (reason-of #(ce/build-closure! [(:cid forged)] store))))))
+
+  (testing "unsorted and duplicate parents rejected with :unsorted-parents"
+    (let [base-v2 {:format ce/format-v2
+                   :merge-policy ce/merge-policy-v1
+                   :database-id "db-u"
+                   :epoch 2
+                   :tx-root cid-col-root
+                   :logical-checkpoint-root cid-csr-root
+                   :schema-root cid-oac-root
+                   :model-contract-root cid-model-root
+                   :admission-policy-root cid-adm-root}]
+      (is (= :unsorted-parents
+             (reason-of #(ce/validate-commit-structure!
+                          (assoc base-v2 :parents ["bafyreizparent" "bafyreiaparent"])))))
+      (is (= :unsorted-parents
+             (reason-of #(ce/validate-commit-structure!
+                          (assoc base-v2 :parents ["bafyreiaparent" "bafyreiaparent"])))))))
+
+  (testing "fan-in > 16 rejected with :fan-in-exceeded"
+    (let [parents-17 (vec (for [i (range 17)] (format "bafyreiparent%02daaaaaaaaaaaaaaaaaaaaaa" i)))
+          v2-17 {:format ce/format-v2
+                 :merge-policy ce/merge-policy-v1
+                 :database-id "db-fan"
+                 :parents parents-17
+                 :epoch 2
+                 :tx-root cid-col-root
+                 :logical-checkpoint-root cid-csr-root
+                 :schema-root cid-oac-root
+                 :model-contract-root cid-model-root
+                 :admission-policy-root cid-adm-root}]
+      (is (= :fan-in-exceeded (reason-of #(ce/validate-commit-structure! v2-17))))
+      (is (= :fan-in-exceeded (reason-of #(ce/canonical-parents parents-17))))))
+
+  (testing "unrelated histories (two distinct geneses) rejected with :unrelated-histories"
+    (let [s0-cid (ce/schema-cid base-schema-v0)
+          schema-store {s0-cid base-schema-v0}
+          g1 (ce/make-v1-commit {:database-id "same-db"
+                                 :parents [] :epoch 0
+                                 :tx-root (ce/compute-cidv1 :dag-cbor [:g1])
+                                 :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor [:g1])
+                                 :schema-root s0-cid
+                                 :model-contract-root cid-model-root
+                                 :admission-policy-root cid-adm-root})
+          g2 (ce/make-v1-commit {:database-id "same-db"
+                                 :parents [] :epoch 0
+                                 :tx-root (ce/compute-cidv1 :dag-cbor [:g2])
+                                 :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor [:g2])
+                                 :schema-root s0-cid
+                                 :model-contract-root cid-model-root
+                                 :admission-policy-root cid-adm-root})
+          store {(:cid g1) (:commit g1) (:cid g2) (:commit g2)}]
+      (is (= :unrelated-histories
+             (reason-of #(ce/merge-commits [(:cid g1) (:cid g2)] store schema-store))))))
+
+  (testing "CIDv0 view-root refused fail-closed with :car/cidv0-rejected"
+    (doseq [k [:column-root :csr-root :oac-schema-cid :carv2-hint]]
+      (let [v2-bad {:format ce/format-v2
+                    :merge-policy ce/merge-policy-v1
+                    :database-id "db-cidv0"
+                    :parents ["bafyreiaparent0000000000" "bafyreibparent0000000000"]
+                    :epoch 2
+                    :tx-root cid-col-root
+                    :logical-checkpoint-root cid-csr-root
+                    :schema-root cid-oac-root
+                    :model-contract-root cid-model-root
+                    :admission-policy-root cid-adm-root
+                    k cidv0-sample}]
+        (is (= :car/cidv0-rejected
+               (reason-of #(ce/validate-commit-structure! v2-bad)))))))
+
+  (testing "v1 parent count (>1) and v2 parent count (<2) refused fail-closed"
+    (is (= :invalid-parent-count
+           (reason-of #(ce/make-v1-commit {:database-id "db-p"
+                                           :parents ["bafyreiaparent0000000000" "bafyreibparent0000000000"]
+                                           :epoch 1
+                                           :tx-root cid-col-root
+                                           :logical-checkpoint-root cid-csr-root
+                                           :schema-root cid-oac-root
+                                           :model-contract-root cid-model-root
+                                           :admission-policy-root cid-adm-root}))))
+    (is (= :invalid-parent-count
+           (reason-of #(ce/validate-commit-structure!
+                        {:format ce/format-v2
+                         :merge-policy ce/merge-policy-v1
+                         :database-id "db-p"
+                         :parents ["bafyreiaparent0000000000"]
+                         :epoch 1
+                         :tx-root cid-col-root
+                         :logical-checkpoint-root cid-csr-root
+                         :schema-root cid-oac-root
+                         :model-contract-root cid-model-root
+                         :admission-policy-root cid-adm-root})))))
+
+  (testing "same-epoch :cardinality/one conflict resolves deterministically by higher commit-cid"
+    (let [s0-cid (ce/schema-cid base-schema-v0)
+          schema-store {s0-cid base-schema-v0}
+          g (ce/make-v1-commit {:database-id "db-tie"
+                                :parents [] :epoch 0
+                                :tx-root (ce/compute-cidv1 :dag-cbor [:g])
+                                :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor [:g])
+                                :schema-root s0-cid
+                                :model-contract-root cid-model-root
+                                :admission-policy-root cid-adm-root
+                                :tx-datoms [[:e1 :account/label "base" true]]})
+          b1-tx [[:e1 :account/label "val-left" true]]
+          b1 (ce/make-v1-commit {:database-id "db-tie"
+                                 :parents [(:cid g)] :epoch 1
+                                 :tx-root (ce/compute-cidv1 :dag-cbor b1-tx)
+                                 :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor b1-tx)
+                                 :schema-root s0-cid
+                                 :model-contract-root cid-model-root
+                                 :admission-policy-root cid-adm-root
+                                 :tx-datoms b1-tx})
+          b2-tx [[:e1 :account/label "val-right" true]]
+          b2 (ce/make-v1-commit {:database-id "db-tie"
+                                 :parents [(:cid g)] :epoch 1
+                                 :tx-root (ce/compute-cidv1 :dag-cbor b2-tx)
+                                 :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor b2-tx)
+                                 :schema-root s0-cid
+                                 :model-contract-root cid-model-root
+                                 :admission-policy-root cid-adm-root
+                                 :tx-datoms b2-tx})
+          store {(:cid g) (:commit g) (:cid b1) (:commit b1) (:cid b2) (:commit b2)}
+          expected-winner (if (pos? (compare (:cid b1) (:cid b2))) "val-left" "val-right")
+          m (ce/merge-commits [(:cid b1) (:cid b2)] store schema-store)]
+      (is (= [expected-winner] (mapv :v (:visible-datoms m))))
+      (is (= :car/cidv0-rejected
+             (reason-of #(ce/merge-commits [(:cid b1) (:cid b2)] store schema-store
+                                           {:view-roots {:column-root cidv0-sample}}))))))
+
+  (testing "merge-commits rejects a branch containing a breaking schema change"
+    (let [s0 base-schema-v0
+          s0-cid (ce/schema-cid s0)
+          s-bad (assoc-in s0 [:attributes :account/label :value-type] :kotoba/I64)
+          s-bad-cid (ce/schema-cid s-bad)
+          schema-store {s0-cid s0 s-bad-cid s-bad}
+          g (ce/make-v1-commit {:database-id "db-break"
+                                :parents [] :epoch 0
+                                :tx-root (ce/compute-cidv1 :dag-cbor [:g])
+                                :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor [:g])
+                                :schema-root s0-cid
+                                :model-contract-root cid-model-root
+                                :admission-policy-root cid-adm-root})
+          bad-branch (ce/make-v1-commit {:database-id "db-break"
+                                         :parents [(:cid g)] :epoch 1
+                                         :tx-root (ce/compute-cidv1 :dag-cbor [:bad])
+                                         :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor [:bad])
+                                         :schema-root s-bad-cid
+                                         :model-contract-root cid-model-root
+                                         :admission-policy-root cid-adm-root})
+          ok-branch (ce/make-v1-commit {:database-id "db-break"
+                                        :parents [(:cid g)] :epoch 1
+                                        :tx-root (ce/compute-cidv1 :dag-cbor [:ok])
+                                        :logical-checkpoint-root (ce/compute-cidv1 :dag-cbor [:ok])
+                                        :schema-root s0-cid
+                                        :model-contract-root cid-model-root
+                                        :admission-policy-root cid-adm-root})
+          store {(:cid g) (:commit g)
+                 (:cid bad-branch) (:commit bad-branch)
+                 (:cid ok-branch) (:commit ok-branch)}]
+      (is (= :incompatible-schema-evolution
+             (reason-of #(ce/merge-commits [(:cid bad-branch) (:cid ok-branch)]
+                                           store schema-store)))))))
