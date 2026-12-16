@@ -1,0 +1,142 @@
+; Pure Kotoba S-form Companion Ontology for kotoba-lang/kotobase
+; Conforms to kotoba/oac/v1 S-form (zero EDN reader tags, Data != Authority).
+; Primary executable OSDK SSOT: osdk/ontology.mts + osdk/runtime.mts
+
+(ontology kotoba.lang.kotobasegoverneddag.ontology
+  (:version 1)
+  (:schema-version "kotoba/oac/v1")
+  (:status :active-companion)
+  (:verification-state :confirmed)
+  (:as-of "2026-12-16")
+  (:authority "kotoba-lang/kotobase")
+  (:iri-base "https://itonami.cloud/ns/kotobase-governed-dag#")
+  (:imports ["lang/ontology-as-code.kotoba" "west-manifest/docs/process-cycle/ontology/oac/governance-core.kotoba" "itonami/ontology/oac-keisan-shushu.kotoba"])
+
+  (class :kotobase-governed-dag/CommitDagNode
+    (:extends [:kotoba/Resource])
+    (:implements [:gov/DomainGovernedArtifact :gov/DomainGovernedArtifact])
+    (:verification-state :confirmed)
+    (:primary-key :kotobase-governed-dag/entityId)
+    (:required [:kotobase-governed-dag/entityId :kotobase-governed-dag/cid :kotobase-governed-dag/parentCids :kotobase-governed-dag/signedAt :kotobase-governed-dag/isSigned :kotobase-governed-dag/schemaVersion])
+    (:invariant "isSigned == true AND no mutation after signedAt")
+    (:meaning "Core invariant: every commit in the DAG must carry a valid cryptographic signature and be immutable once committed."))
+
+  (class :kotobase-governed-dag/DatomRecord
+    (:extends [:kotoba/Resource])
+    (:implements [:gov/DomainGovernedArtifact :gov/DomainGovernedArtifact])
+    (:verification-state :confirmed)
+    (:primary-key :kotobase-governed-dag/entityId)
+    (:required [:kotobase-governed-dag/entityId :kotobase-governed-dag/attribute :kotobase-governed-dag/value :kotobase-governed-dag/txIndex :kotobase-governed-dag/committedAt :kotobase-governed-dag/retracted])
+    (:invariant "parentCids resolve to a single canonical head via deterministic merge")
+    (:meaning "Ensures that commits with multiple parents resolve deterministically per ADR 2610101200."))
+
+  (class :kotobase-governed-dag/CapabilityBackend
+    (:extends [:kotoba/Resource])
+    (:implements [:gov/DomainGovernedArtifact :gov/DomainGovernedArtifact])
+    (:verification-state :confirmed)
+    (:primary-key :kotobase-governed-dag/entityId)
+    (:required [:kotobase-governed-dag/entityId :kotobase-governed-dag/backendName :kotobase-governed-dag/isRemote :kotobase-governed-dag/encryptionEnabled :kotobase-governed-dag/registeredAt :kotobase-governed-dag/benchScore])
+    (:invariant "no direct network dependency in core library; all I/O via port injection")
+    (:meaning "Enforces that all storage access flows through host-injected ports with no baked-in HTTP actor."))
+
+  (class :kotobase-governed-dag/GovernedExecutionContract
+    (:extends [:kotoba/Resource])
+    (:implements [:gov/DomainGovernedArtifact :gov/DomainGovernedArtifact])
+    (:verification-state :confirmed)
+    (:primary-key :kotobase-governed-dag/entityId)
+    (:required [:kotobase-governed-dag/entityId :kotobase-governed-dag/contractId :kotobase-governed-dag/category :kotobase-governed-dag/isEnforced :kotobase-governed-dag/issuedAt :kotobase-governed-dag/replayable])
+    (:invariant "replayable == true AND replay produces identical datom set")
+    (:meaning "Guarantees that any committed state can be deterministically replayed from the DAG root."))
+
+  (class :kotobase-governed-dag/SemanticPlane
+    (:extends [:kotoba/Resource])
+    (:implements [:gov/DomainGovernedArtifact :gov/DomainGovernedArtifact])
+    (:verification-state :confirmed)
+    (:primary-key :kotobase-governed-dag/entityId)
+    (:required [:kotobase-governed-dag/entityId :kotobase-governed-dag/planeName :kotobase-governed-dag/chunkCount :kotobase-governed-dag/coverageRatio :kotobase-governed-dag/lastIndexedAt :kotobase-governed-dag/isActive])
+    (:invariant "no host dependency AND no mutable-ref service dependency")
+    (:meaning "Enforces that kotobase is a library with no host, no deployment, and no user state (ADR 0050)."))
+
+  (class :kotobase-governed-dag/IdentityScheme
+    (:extends [:kotoba/Resource])
+    (:implements [:gov/DomainGovernedArtifact :gov/DomainGovernedArtifact])
+    (:verification-state :confirmed)
+    (:primary-key :kotobase-governed-dag/entityId)
+    (:required [:kotobase-governed-dag/entityId :kotobase-governed-dag/schemeName :kotobase-governed-dag/keyLengthBits :kotobase-governed-dag/isHostScoped :kotobase-governed-dag/activatedAt :kotobase-governed-dag/supportsReboot])
+    (:invariant "Data != Authority; requires VALIDATE_ONLY before execution.")
+    (:meaning "A cryptographic identity scheme (Ed25519, etc.) used for signing commits and verifying authority."))
+
+  (relation :kotobase-governed-dag/commitContainsDatoms
+    (:from :kotobase-governed-dag/CommitDagNode)
+    (:to :kotobase-governed-dag/DatomRecord)
+    (:foreign-key :kotobase-governed-dag/entityId))
+
+  (relation :kotobase-governed-dag/backendStoresCommits
+    (:from :kotobase-governed-dag/CapabilityBackend)
+    (:to :kotobase-governed-dag/CommitDagNode)
+    (:foreign-key :kotobase-governed-dag/entityId))
+
+  (relation :kotobase-governed-dag/contractGovernsBackend
+    (:from :kotobase-governed-dag/GovernedExecutionContract)
+    (:to :kotobase-governed-dag/CapabilityBackend)
+    (:foreign-key :kotobase-governed-dag/entityId))
+
+  (relation :kotobase-governed-dag/semanticPlaneIndexesCommits
+    (:from :kotobase-governed-dag/SemanticPlane)
+    (:to :kotobase-governed-dag/CommitDagNode)
+    (:foreign-key :kotobase-governed-dag/entityId))
+
+  (relation :kotobase-governed-dag/identitySchemeSignsCommits
+    (:from :kotobase-governed-dag/IdentityScheme)
+    (:to :kotobase-governed-dag/CommitDagNode)
+    (:foreign-key :kotobase-governed-dag/entityId))
+
+  (cross-relation :kotobase-governed-dag/kotobaseGovernedDagToRepositoryAnchor
+    (:from :kotobase-governed-dag/CommitDagNode)
+    (:target-ontology "west-manifest.governance-core")
+    (:to :gov/RepositoryAnchor)
+    (:foreign-key :kotobase-governed-dag/repositoryAnchorId))
+
+  (cross-relation :kotobase-governed-dag/kotobaseGovernedDagToCanonicalParent
+    (:from :kotobase-governed-dag/CommitDagNode)
+    (:target-ontology "itonami.oac.keisan.shushu")
+    (:to :oac/SekaiShushuDomain)
+    (:foreign-key :kotobase-governed-dag/canonicalTargetId))
+
+  (action :kotobase-governed-dag/verify-commit-signature
+    (:target :kotobase-governed-dag/CommitDagNode)
+    (:execution-protocol :validate-only-then-execute)
+    (:authority :none-data-only)
+    (:meaning "Verify the cryptographic signature on a commit DAG node and update isSigned status."))
+
+  (action :kotobase-governed-dag/retract-datom
+    (:target :kotobase-governed-dag/DatomRecord)
+    (:execution-protocol :validate-only-then-execute)
+    (:authority :none-data-only)
+    (:meaning "Mark a datom as retracted within the Datomic-shaped database layer."))
+
+  (action :kotobase-governed-dag/register-capability-backend
+    (:target :kotobase-governed-dag/CapabilityBackend)
+    (:execution-protocol :validate-only-then-execute)
+    (:authority :none-data-only)
+    (:meaning "Register a new storage backend for capability workload execution."))
+
+  (action :kotobase-governed-dag/enforce-governed-contract
+    (:target :kotobase-governed-dag/GovernedExecutionContract)
+    (:execution-protocol :validate-only-then-execute)
+    (:authority :none-data-only)
+    (:meaning "Toggle enforcement status of a governed execution contract."))
+
+  (action :kotobase-governed-dag/index-semantic-plane
+    (:target :kotobase-governed-dag/SemanticPlane)
+    (:execution-protocol :validate-only-then-execute)
+    (:authority :none-data-only)
+    (:meaning "Trigger re-indexing of semantic chunks within a plane."))
+
+  (action :kotobase-governed-dag/rotate-identity-scheme
+    (:target :kotobase-governed-dag/IdentityScheme)
+    (:execution-protocol :validate-only-then-execute)
+    (:authority :none-data-only)
+    (:meaning "Rotate the key material for an identity scheme and update activation timestamp."))
+
+)
