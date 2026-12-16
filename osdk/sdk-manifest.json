@@ -1,0 +1,98 @@
+{
+  "ontologyRid": "ri.ontology.main.ontology.kotoba-lang-kotobase-v1",
+  "ontologyApiName": "kotobaLangKotobase",
+  "ontologySha256": "0713cacb09f865bef7ef5f2d39d32cba03c60170020eca3b8f94d18cd0a4b8d5",
+  "ontologyMetadataSha256": "804a6c1d1aa40f469096dc2c699f9e0cbb2ef0ae20dd9e203b95597d7aee3ac4",
+  "sdkTreeSha256": "f307e49620ac610c1f0bd43980aec10bb60113e0c6e4e56741942a65b2ec1960",
+  "fileCount": 22,
+  "files": [
+    {
+      "path": "sdk/OntologyMetadata.ts",
+      "sha256": "3401b894ef19e87fe8d0a2259700a706c08c1d8dcad203c19ae52774233e7cf5"
+    },
+    {
+      "path": "sdk/index.ts",
+      "sha256": "a47858770de9a52bf3e5e8449e80d47ec2e753dc2851ffbb1b546a7b1a40a767"
+    },
+    {
+      "path": "sdk/ontology/actions.ts",
+      "sha256": "39dcfc8cfd185959e6936bdfa87b3ab7c218d4155cd47e4bc6c9ea8a8e76dffd"
+    },
+    {
+      "path": "sdk/ontology/actions/enforceGovernedContract.ts",
+      "sha256": "3a352ff087d84e65b16c594215eafa3a83784703b8257a96a5a20c927b4f8073"
+    },
+    {
+      "path": "sdk/ontology/actions/indexSemanticPlane.ts",
+      "sha256": "0823a2def7a45ea56d58e0068a969ff7275da23419c45f370d20231413b16cf8"
+    },
+    {
+      "path": "sdk/ontology/actions/registerCapabilityBackend.ts",
+      "sha256": "420fea1e71fa52cc9c49a253183c4d4ca416c24bd6b8bcb27cb76fad3437f511"
+    },
+    {
+      "path": "sdk/ontology/actions/retractDatom.ts",
+      "sha256": "a34bbb452bbb525262356982dc23e0b7a0c86025396bc6cfe6674b3a94be915c"
+    },
+    {
+      "path": "sdk/ontology/actions/rotateIdentityScheme.ts",
+      "sha256": "6c1ed1836ebd2c312bd813c59d75ee0e392cb768b9debb6b945f149ef9de1f87"
+    },
+    {
+      "path": "sdk/ontology/actions/verifyCommitSignature.ts",
+      "sha256": "74c5933a0a164f04a9059df997ac7076b8460744e90d53ab3470a4857a3d0623"
+    },
+    {
+      "path": "sdk/ontology/agents.ts",
+      "sha256": "8e609bb71c20b858c77f0e9f90bb1319db8477b13f9f965f1a1e18524bf50881"
+    },
+    {
+      "path": "sdk/ontology/interfaces.ts",
+      "sha256": "880015bae18831f601d8d4b2bac91a534e2cc2b1b79c6e75658dbf90cf86e3b5"
+    },
+    {
+      "path": "sdk/ontology/interfaces/DomainGovernedArtifact.ts",
+      "sha256": "ac53fde8353c9801d02af7d3d3bfeb11ad11ae20d715e847a3bde7fb8a24ea8b"
+    },
+    {
+      "path": "sdk/ontology/objects.ts",
+      "sha256": "a6bd6a2683e72b197fb2b918b91b80a1f5befb3642cd82e0bc1960ca3d114128"
+    },
+    {
+      "path": "sdk/ontology/objects/CapabilityBackend.ts",
+      "sha256": "1b69b3d3d0dabb095aeb901ee64645a46e2803eebf04acf49efa9c01ffb89ff5"
+    },
+    {
+      "path": "sdk/ontology/objects/CommitDagNode.ts",
+      "sha256": "71decdf85bc37fa242120b3e5ee20ad120db321aab7a38f4d7b17e5cae0860aa"
+    },
+    {
+      "path": "sdk/ontology/objects/DatomRecord.ts",
+      "sha256": "fa1559ac35bb14e0f8d1c731ade9e046f4181360455d13ab0d4445db31249b1a"
+    },
+    {
+      "path": "sdk/ontology/objects/GovernedExecutionContract.ts",
+      "sha256": "1ee55181943a49bd4b44e181fdd2705e47dd550a59b17b90171bfe183bc015f7"
+    },
+    {
+      "path": "sdk/ontology/objects/IdentityScheme.ts",
+      "sha256": "fb783b12ab40a360c22e85aa8e2c2390229dab52304e69a713db35dd372c83a5"
+    },
+    {
+      "path": "sdk/ontology/objects/RepositoryAnchor.ts",
+      "sha256": "9a6921d1229d7271780fe4b6e6004285a05eb80f34f00ca171475df681fc3347"
+    },
+    {
+      "path": "sdk/ontology/objects/SekaiShushuDomain.ts",
+      "sha256": "39201ba8671c82c6603b2378240519d113dd1a381aac9e36cfeb8625eaf900c1"
+    },
+    {
+      "path": "sdk/ontology/objects/SemanticPlane.ts",
+      "sha256": "ff6779bd2666131aa742157e14194e5794a6105bc3e2c66a2b0e65ce82f2ec14"
+    },
+    {
+      "path": "sdk/ontology/queries.ts",
+      "sha256": "8e609bb71c20b858c77f0e9f90bb1319db8477b13f9f965f1a1e18524bf50881"
+    }
+  ]
+}

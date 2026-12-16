@@ -1,0 +1,696 @@
+; Markdown Documentation OaC Manifest for kotoba-lang/kotobase
+; Metadata + SHA-256 index only (full-text-held: false, ADR-0093 safe).
+
+(ontology kotoba.lang.kotobasegoverneddag.docs
+  (:version 1)
+  (:schema-version "kotoba/oac/v1")
+  (:authority "kotoba-lang/kotobase")
+  (:imports ["lang/ontology-as-code.kotoba" "west-manifest/docs/process-cycle/ontology/oac/governance-core.kotoba"])
+  (:md-count 114)
+  (:full-text-held false)
+
+  (instance :gov/DocumentationArtifact :md/doc-1
+    (:md/path "AGENTS.md")
+    (:md/role :doc)
+    (:md/bytes 2331)
+    (:md/sha256 "09aad44ecdcc4fa9842f4d5629bec36014f4247f95a6ed12b11ef062f6a9a105"))
+
+  (instance :gov/DocumentationArtifact :md/doc-2
+    (:md/path "GOVERNANCE.md")
+    (:md/role :doc)
+    (:md/bytes 2321)
+    (:md/sha256 "daf2200214f0fb7c178353f6f6bc6d030afb918e90ee080aba5079e920a0de46"))
+
+  (instance :gov/DocumentationArtifact :md/doc-3
+    (:md/path "README.md")
+    (:md/role :readme)
+    (:md/bytes 36194)
+    (:md/sha256 "7afa71a3a9c183fd87c531322b036553c01efa3811a08a040ffa719a7657236e"))
+
+  (instance :gov/DocumentationArtifact :md/doc-4
+    (:md/path "capability-bench/README-semantic.md")
+    (:md/role :doc)
+    (:md/bytes 10237)
+    (:md/sha256 "e02fa2f83102eeab2481aa73c65eb5bcc8718d657b191bb1504e7b7453ad1d84"))
+
+  (instance :gov/DocumentationArtifact :md/doc-5
+    (:md/path "capability-bench/README-storage.md")
+    (:md/role :doc)
+    (:md/bytes 10858)
+    (:md/sha256 "c59c7701656916e3b8b91f69e61ebe2c7c116551f769bfba81a7466b4966d36e"))
+
+  (instance :gov/DocumentationArtifact :md/doc-6
+    (:md/path "capability-bench/README.md")
+    (:md/role :readme)
+    (:md/bytes 22187)
+    (:md/sha256 "fcdd98dce94a5b023ade657ba75ed899ee3d189d1fec2eb9941ae55aa6b0f7a9"))
+
+  (instance :gov/DocumentationArtifact :md/doc-7
+    (:md/path "docs/ADR-evidence-plane.md")
+    (:md/role :adr)
+    (:md/bytes 9068)
+    (:md/sha256 "20dcc796fd21077f8d36048abaa523f10ba55935674c68e025bb460e9ef0536c"))
+
+  (instance :gov/DocumentationArtifact :md/doc-8
+    (:md/path "docs/ADR-execution-contract.md")
+    (:md/role :adr)
+    (:md/bytes 3891)
+    (:md/sha256 "b1b826a0422b2a425b1a2809872b332005b7e5a6451d3738fe95c0ec6576e6b3"))
+
+  (instance :gov/DocumentationArtifact :md/doc-9
+    (:md/path "docs/ADR-governed-execution.md")
+    (:md/role :adr)
+    (:md/bytes 8874)
+    (:md/sha256 "391bb3a1237d58f331c7f194b63bfb284f31166f0895c56d6d7c5462ad75a0d7"))
+
+  (instance :gov/DocumentationArtifact :md/doc-10
+    (:md/path "docs/ADR-stack-topology.md")
+    (:md/role :adr)
+    (:md/bytes 4077)
+    (:md/sha256 "402c62c7bdb3a7b0de6662c62efa2c32eede88cec87948776a05af0bf3c03d8e"))
+
+  (instance :gov/DocumentationArtifact :md/doc-11
+    (:md/path "docs/adr/2608090000-rust-free-cid-canonical-route.md")
+    (:md/role :adr)
+    (:md/bytes 5666)
+    (:md/sha256 "2f0bd8ce6b07440029acaebd63112eb87d5c8830cd1a2b466d2e702aec2130e3"))
+
+  (instance :gov/DocumentationArtifact :md/doc-12
+    (:md/path "docs/adr/2609060000-ipld-adl-selector-car-boundaries.md")
+    (:md/role :adr)
+    (:md/bytes 23293)
+    (:md/sha256 "a198ca0b4cdae64994c04a03c567ab914cd23a299beb8200fa8ebffea9339743"))
+
+  (instance :gov/DocumentationArtifact :md/doc-13
+    (:md/path "docs/adr/2610101200-multi-parent-deterministic-merge.md")
+    (:md/role :adr)
+    (:md/bytes 22282)
+    (:md/sha256 "f54b102571453bdf4854e9805f466a6cee785379ddbb1d000fc1176b86e063f5"))
+
+  (instance :gov/DocumentationArtifact :md/doc-14
+    (:md/path "docs/disclosure-surface-measurement.md")
+    (:md/role :doc)
+    (:md/bytes 3745)
+    (:md/sha256 "861369808a8aed88109022f028512a6fe24a7b9429737aca6d2238b86b499f76"))
+
+  (instance :gov/DocumentationArtifact :md/doc-15
+    (:md/path "docs/security/vuln-log.md")
+    (:md/role :doc)
+    (:md/bytes 135)
+    (:md/sha256 "fc056bbb6a463f53f6ce09c296cf78e56b6d38aa4d90570177c8617cbd730f73"))
+
+  (instance :gov/DocumentationArtifact :md/doc-16
+    (:md/path "docs/stack-architecture.md")
+    (:md/role :spec)
+    (:md/bytes 2708)
+    (:md/sha256 "afa746b44a3570d478862a3de867696c746328fa84bf85c36c86eb2731fc95b2"))
+
+  (instance :gov/DocumentationArtifact :md/doc-17
+    (:md/path "docs/storage-architecture.md")
+    (:md/role :spec)
+    (:md/bytes 14425)
+    (:md/sha256 "ddc9a96b22cf6d7372736deafabba0aa1cbec7eef6855b68449f022bc5c4cf53"))
+
+  (instance :gov/DocumentationArtifact :md/doc-18
+    (:md/path "docs/transparency-retention.md")
+    (:md/role :doc)
+    (:md/bytes 791)
+    (:md/sha256 "4f9d72190cfb047332f713cce50dc5da20cc180ced4991d675a0e0b48f84102a"))
+
+  (instance :gov/DocumentationArtifact :md/doc-19
+    (:md/path "docs/versioning.md")
+    (:md/role :doc)
+    (:md/bytes 2150)
+    (:md/sha256 "55899ec08bbc64f577e6d4c20d67e12ce9bbabee50e9410751aedb36460a225a"))
+
+  (instance :gov/DocumentationArtifact :md/doc-20
+    (:md/path "oracle/awai-174/ATOMIC-RECEIPT-SINK-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 3571)
+    (:md/sha256 "0753a33f54b5e3b27d32e0a437a9d34233dd0e556caa56fec076de8b9135b49b"))
+
+  (instance :gov/DocumentationArtifact :md/doc-21
+    (:md/path "oracle/awai-174/ATOMIC-REGISTRY-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 3996)
+    (:md/sha256 "e47f1b6b1f6ce26ee3164a8311d7704f288260f4bf9f2f38a69290d57b450ec8"))
+
+  (instance :gov/DocumentationArtifact :md/doc-22
+    (:md/path "oracle/awai-174/AUTHORITY-EXECUTION-LINK-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1713)
+    (:md/sha256 "a92255eeee1e51dec2949e467cd68addf999485faeb50420e69402c71f602b31"))
+
+  (instance :gov/DocumentationArtifact :md/doc-23
+    (:md/path "oracle/awai-174/AUTHORITY-LINK-ATOMIC-SINK-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1639)
+    (:md/sha256 "70987b55047d9584d08f82b1f73dca2450c060f6a3326a9b573852e5e994d313"))
+
+  (instance :gov/DocumentationArtifact :md/doc-24
+    (:md/path "oracle/awai-174/BASIS-ADMISSION.md")
+    (:md/role :doc)
+    (:md/bytes 3319)
+    (:md/sha256 "5c1211a18ec612cbeb9096dfb8f0e206f7d6d18b2951159d216309536fc5d3ff"))
+
+  (instance :gov/DocumentationArtifact :md/doc-25
+    (:md/path "oracle/awai-174/BOUND-RECEIPT-READ-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 3604)
+    (:md/sha256 "37d9623fabd21469aec8177e5c654c31514c8fb1c05d135506f12b6dfd3491a4"))
+
+  (instance :gov/DocumentationArtifact :md/doc-26
+    (:md/path "oracle/awai-174/FRONTIER-BOUNDS-CLJS-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1587)
+    (:md/sha256 "f2cce2c836f03091fec2e6c15d68525307a38fd7e3abd7d38754e3a08bc92d85"))
+
+  (instance :gov/DocumentationArtifact :md/doc-27
+    (:md/path "oracle/awai-174/GOVERNED-ATOMIC-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 3853)
+    (:md/sha256 "16b227aa32f96ddbf6b631509714b91430da08cbf3aa5c068f0a47a9acb3aa18"))
+
+  (instance :gov/DocumentationArtifact :md/doc-28
+    (:md/path "oracle/awai-174/GOVERNED-ATOMIC-RACE-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2200)
+    (:md/sha256 "9e3def0b85676b3017af759a88614c4602f76caf7f688f917d7049691e807147"))
+
+  (instance :gov/DocumentationArtifact :md/doc-29
+    (:md/path "oracle/awai-174/GOVERNED-BOUND-FOREST-RECEIPT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2790)
+    (:md/sha256 "db4a7394279497c4dec56223c355c9a91c200b11bee79d4f27d4764ed26af988"))
+
+  (instance :gov/DocumentationArtifact :md/doc-30
+    (:md/path "oracle/awai-174/GOVERNED-BOUND-READ-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2364)
+    (:md/sha256 "cdcd02230dd6ee3bc2f8a1d713d01598615d018d836c00d51908beb72524bbda"))
+
+  (instance :gov/DocumentationArtifact :md/doc-31
+    (:md/path "oracle/awai-174/GOVERNED-CAUSAL-TRUST-ALLOWED-MEMORY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1504)
+    (:md/sha256 "a6112c904a90694e5b83c1d65b8ac0600bfed877fc61443e4863b732a63c42a4"))
+
+  (instance :gov/DocumentationArtifact :md/doc-32
+    (:md/path "oracle/awai-174/GOVERNED-CAUSAL-TRUST-REPLAY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1476)
+    (:md/sha256 "96bf97c43427b01c58e988e11187cce307f41295a702dc67540dfff4d8dda6bb"))
+
+  (instance :gov/DocumentationArtifact :md/doc-33
+    (:md/path "oracle/awai-174/GOVERNED-FOREST-MULTI-DURABLE-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3372)
+    (:md/sha256 "04d19aedebe88786ac4ddf355d6c805c8cf7e79fb27310e457b613b149236581"))
+
+  (instance :gov/DocumentationArtifact :md/doc-34
+    (:md/path "oracle/awai-174/GOVERNED-FOREST-MULTIROW-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3564)
+    (:md/sha256 "a0a98ece2354e17b49252c85af49562591fcd4b5f44d2a4612c765567e976899"))
+
+  (instance :gov/DocumentationArtifact :md/doc-35
+    (:md/path "oracle/awai-174/GOVERNED-FOREST-QUERY-AST-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3770)
+    (:md/sha256 "942d637c7e71f015b70953cd1c526ea66027412f533a6e1e3ca83c0e47b03fd7"))
+
+  (instance :gov/DocumentationArtifact :md/doc-36
+    (:md/path "oracle/awai-174/GOVERNED-HOST-ED25519-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2592)
+    (:md/sha256 "6deede3adede6acb0bc050b7c59522a58fcba7f74dfccaf73192a41f5b67bcdb"))
+
+  (instance :gov/DocumentationArtifact :md/doc-37
+    (:md/path "oracle/awai-174/GOVERNED-HOST-FOREST-GUEST-REBOOT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3663)
+    (:md/sha256 "86b4e15e870665c3e99d0d93393b15c68155620f7e20e1916b8eaa14e22c1779"))
+
+  (instance :gov/DocumentationArtifact :md/doc-38
+    (:md/path "oracle/awai-174/GOVERNED-HOST-SCOPED-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1920)
+    (:md/sha256 "85d3c6ffead5df14d578e9cdddc2eb71d4c5e448d315bafe13396978dfcd4a0f"))
+
+  (instance :gov/DocumentationArtifact :md/doc-39
+    (:md/path "oracle/awai-174/GOVERNED-HOST-TEST-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1338)
+    (:md/sha256 "ddb9a34345b96bd1e9cf5596ea912f71327a27f2ed024e8b911c88d208f9c8e5"))
+
+  (instance :gov/DocumentationArtifact :md/doc-40
+    (:md/path "oracle/awai-174/GOVERNED-LINKED-AFTERBOOT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2997)
+    (:md/sha256 "56d9e9d268115581e0b8e1b8b369986945e9cd597fd7581a0224f9024dc99773"))
+
+  (instance :gov/DocumentationArtifact :md/doc-41
+    (:md/path "oracle/awai-174/GOVERNED-LINKED-DENIAL-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1958)
+    (:md/sha256 "acb2b3d936df40206d1308396346d7253c1c0fcc83b6e3b636fa0f2294155132"))
+
+  (instance :gov/DocumentationArtifact :md/doc-42
+    (:md/path "oracle/awai-174/GOVERNED-LINKED-FOREST-GUEST-REBOOT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 5124)
+    (:md/sha256 "962de02a20516a9f89e7adbd1ea1ba676b12a2a848aac4a27cfbf98d2b391637"))
+
+  (instance :gov/DocumentationArtifact :md/doc-43
+    (:md/path "oracle/awai-174/GOVERNED-LINKED-REGISTRY-MEMORY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2418)
+    (:md/sha256 "983ff015ce6679becab4e7375e83ab648606a49696cfc78f9ee5adb8275b1573"))
+
+  (instance :gov/DocumentationArtifact :md/doc-44
+    (:md/path "oracle/awai-174/GOVERNED-PERSISTENT-READ-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 5628)
+    (:md/sha256 "fe6773072310df508cc9ead546379f2a1ccaf0f8234e8f7d82d1fd15cfd0d279"))
+
+  (instance :gov/DocumentationArtifact :md/doc-45
+    (:md/path "oracle/awai-174/GOVERNED-PORTS-ADAPTER-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1546)
+    (:md/sha256 "d46d71f22d026b136d8a91e457a125ccc18622e552217696a0e57183d8485490"))
+
+  (instance :gov/DocumentationArtifact :md/doc-46
+    (:md/path "oracle/awai-174/GOVERNED-PORTS-PERSISTENT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2181)
+    (:md/sha256 "a81345a0219bd85603b7a27990818c4bea5b3ba3686aefdb7f87b38a48f465f3"))
+
+  (instance :gov/DocumentationArtifact :md/doc-47
+    (:md/path "oracle/awai-174/GOVERNED-PORTS-PRECAS-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1656)
+    (:md/sha256 "84443915953e7bf3fc83b47db78c2b2588b27d8c5fb6dc6221cb9ff86a9d0ede"))
+
+  (instance :gov/DocumentationArtifact :md/doc-48
+    (:md/path "oracle/awai-174/GOVERNED-PORTS-READ-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2554)
+    (:md/sha256 "8147d7e6820a04198528ac39065234ba33f107aca599234b5c8d83d212c13442"))
+
+  (instance :gov/DocumentationArtifact :md/doc-49
+    (:md/path "oracle/awai-174/GOVERNED-PORTS-REGISTRY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1770)
+    (:md/sha256 "00edc2fd53038884e92c814d25b1c0e3a9cf4d6906310dc87283ecd1501d20df"))
+
+  (instance :gov/DocumentationArtifact :md/doc-50
+    (:md/path "oracle/awai-174/GOVERNED-PORTS-REGISTRY-REPLAY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1410)
+    (:md/sha256 "739ac227c0ceb4098e525051d2171b6fca72a5d8dbed06c49fa2466b431f835f"))
+
+  (instance :gov/DocumentationArtifact :md/doc-51
+    (:md/path "oracle/awai-174/GOVERNED-PORTS-TWOPACK-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1990)
+    (:md/sha256 "88bbcc0badb0c6c94c49b343ea65455e4155eb328d7ec8e9eacc1cc76ece4af3"))
+
+  (instance :gov/DocumentationArtifact :md/doc-52
+    (:md/path "oracle/awai-174/GOVERNED-READ-SUITE-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2560)
+    (:md/sha256 "4ae56e254b49ecf87217b4301f983081ac14203734a6bdfbbc77e1a3b770a969"))
+
+  (instance :gov/DocumentationArtifact :md/doc-53
+    (:md/path "oracle/awai-174/GOVERNED-REGISTRY-ENTRY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 5832)
+    (:md/sha256 "ce58b7b1f297fac2bae8a410c6a3cf674a78ce6e7208eccbd51e8495d109f655"))
+
+  (instance :gov/DocumentationArtifact :md/doc-54
+    (:md/path "oracle/awai-174/GOVERNED-REGISTRY-GUEST-REBOOT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3001)
+    (:md/sha256 "c0ceb54e77718c9a2405c864ee85f7b217a6dd5b9761498186611d7f9f7bdc85"))
+
+  (instance :gov/DocumentationArtifact :md/doc-55
+    (:md/path "oracle/awai-174/GOVERNED-REGISTRY-POSTBOOT-HOST-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2765)
+    (:md/sha256 "0529a8a70ed8c9d60693ce6b1d02ae5a6e19dcc0afae614c67779c19402b1200"))
+
+  (instance :gov/DocumentationArtifact :md/doc-56
+    (:md/path "oracle/awai-174/GOVERNED-SCOPE-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2715)
+    (:md/sha256 "503fdb27cc58b4743ca16b7a419fbf664e2b3f58a509d7cc34b44285a392eba2"))
+
+  (instance :gov/DocumentationArtifact :md/doc-57
+    (:md/path "oracle/awai-174/GOVERNED-SCOPED-AUTHORITY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2054)
+    (:md/sha256 "73bf2c058a876dc82fff8a8ab0bab6e1ab5346b5fe16a7002589f16fd0f7c191"))
+
+  (instance :gov/DocumentationArtifact :md/doc-58
+    (:md/path "oracle/awai-174/GOVERNED-SCOPED-FOREST-GUEST-REBOOT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3488)
+    (:md/sha256 "d68606375f98da976e0c58846e74ccdf5d1c5b460a59e6679a708f6d06379b80"))
+
+  (instance :gov/DocumentationArtifact :md/doc-59
+    (:md/path "oracle/awai-174/GOVERNED-SIGNED-AUTHORITY-MEMORY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2139)
+    (:md/sha256 "972b2f673a24e97cf6b318439fbec7f472c3f73b19e63ccb98175d44a98d844a"))
+
+  (instance :gov/DocumentationArtifact :md/doc-60
+    (:md/path "oracle/awai-174/GOVERNED-SIGNED-PROLLY-FOREST-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2823)
+    (:md/sha256 "e54590420d806efabfbe2bb91fb19796c62af54ba79c1a8062a6ce989bcd8c08"))
+
+  (instance :gov/DocumentationArtifact :md/doc-61
+    (:md/path "oracle/awai-174/GOVERNED-TWOPACK-GUEST-REBOOT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1957)
+    (:md/sha256 "bddd65190d3a6a9df255c913ddf45441e298f966fa6b881bb80021988d717146"))
+
+  (instance :gov/DocumentationArtifact :md/doc-62
+    (:md/path "oracle/awai-174/GOVERNED-TWOPACK-GUEST-WRITE-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 3139)
+    (:md/sha256 "292ad5198f87180ddb9df8b6782e44bdb798037a306dbbebf508fe156cf2ccd1"))
+
+  (instance :gov/DocumentationArtifact :md/doc-63
+    (:md/path "oracle/awai-174/GOVERNED-TWOPACK-POSTBOOT-QUERY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1359)
+    (:md/sha256 "64fc67e71b93763611ed63e3e8d1b4c7e898aa456472cb3dc1dc23ff0b1fd370"))
+
+  (instance :gov/DocumentationArtifact :md/doc-64
+    (:md/path "oracle/awai-174/GOVERNED-TWOPACK-POSTBOOT-REPLAY-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2903)
+    (:md/sha256 "8fa6d70e008ef162a37e3c085cc01c2b081c6416576a6a3489fe3f7d82ebd544"))
+
+  (instance :gov/DocumentationArtifact :md/doc-65
+    (:md/path "oracle/awai-174/GUEST-GIB-AUTHENTICATED-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1927)
+    (:md/sha256 "3cb11d1296cd7115da888513fd43eb3f3001f22e504f452839b2b262a8ea9d3a"))
+
+  (instance :gov/DocumentationArtifact :md/doc-66
+    (:md/path "oracle/awai-174/GUEST-GIB-AUTHENTICATED-REBOOT-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1741)
+    (:md/sha256 "262bbbbf24936a44026880bc50b220f8cc726beda1dd71a18090a99e9485dd17"))
+
+  (instance :gov/DocumentationArtifact :md/doc-67
+    (:md/path "oracle/awai-174/GUEST-POSTBOOT-ALLOWED-QUERY-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 3054)
+    (:md/sha256 "4a8dff1d9d1d6d86ab528c2f1f5fea74988a147d641004a5ae384c1f8a563473"))
+
+  (instance :gov/DocumentationArtifact :md/doc-68
+    (:md/path "oracle/awai-174/GUEST-WRITTEN-TWOPACK-POSTBOOT-REPLAY-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1617)
+    (:md/sha256 "549c5fb4be23544b1b721cd243adeefd6c3312c4cfe04c9144d0d516953a2dcd"))
+
+  (instance :gov/DocumentationArtifact :md/doc-69
+    (:md/path "oracle/awai-174/HOSTED-RECEIPT-PUBLICATION-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2119)
+    (:md/sha256 "2b0fb33061cd9b9881e09482857d4806f2a2f47903c892fccb8185038163d50c"))
+
+  (instance :gov/DocumentationArtifact :md/doc-70
+    (:md/path "oracle/awai-174/IPLD-CID-LENGTH-PIN-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1201)
+    (:md/sha256 "47ff5a2dde56eceac8374532ec74933e78e482200400f36a812af543a3579045"))
+
+  (instance :gov/DocumentationArtifact :md/doc-71
+    (:md/path "oracle/awai-174/IPLD-PREFLIGHT-PIN-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1394)
+    (:md/sha256 "658761760d80c20f6e67cb15cd761140175cc5c52833c874a3a12ed105d12413"))
+
+  (instance :gov/DocumentationArtifact :md/doc-72
+    (:md/path "oracle/awai-174/KEY-REGISTRY-UNIQUENESS-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 4877)
+    (:md/sha256 "89a61e39fc8273dcff916892c1de0492d4f9e89a4837c1ba1c1f9c2628a232e2"))
+
+  (instance :gov/DocumentationArtifact :md/doc-73
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-FOREST-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2035)
+    (:md/sha256 "6231267790e9ff3e82e26a134b025fb6c2336820b3c10d9516c20c2cacc194b7"))
+
+  (instance :gov/DocumentationArtifact :md/doc-74
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-FOREST-DISCOVERY-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1522)
+    (:md/sha256 "6bacd807ee66b2695afaf649b78b77c095ed39bd1229b4fc368de8028911171a"))
+
+  (instance :gov/DocumentationArtifact :md/doc-75
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-FOREST-GUEST-REBOOT-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2275)
+    (:md/sha256 "8ac30dca541a4f51909883a7c9af694360c7e700b558a84b0cf5127729f26dce"))
+
+  (instance :gov/DocumentationArtifact :md/doc-76
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-FOREST-KILL-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1431)
+    (:md/sha256 "6c5c883d183ffdd60626e7edd22dfc5ee9335ae175e952957cbb1c60b60671e6"))
+
+  (instance :gov/DocumentationArtifact :md/doc-77
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-FOREST-MISSING-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1346)
+    (:md/sha256 "4a567b33eb3030cbf64bac6c5503a3d4439717c16c18c4d9a93b33b926cbc6d2"))
+
+  (instance :gov/DocumentationArtifact :md/doc-78
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-FOREST-POSTCAS-KILL-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1452)
+    (:md/sha256 "92b5608c1a4811790f99b0f4f9e04a3dc654819e5a2f2e094767eaf38fc33c87"))
+
+  (instance :gov/DocumentationArtifact :md/doc-79
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-FOREST-REJECT-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1521)
+    (:md/sha256 "b71f806a0c2e539abfc02629c03faf88da32459ceaff3ba8e53036fd9359d080"))
+
+  (instance :gov/DocumentationArtifact :md/doc-80
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-GIB-GUEST-REBOOT-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2527)
+    (:md/sha256 "77e33b7b298602ac89898383c9ed7e2468fb26f9773454e9e450027965ce6efc"))
+
+  (instance :gov/DocumentationArtifact :md/doc-81
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-GIB-LOCATION-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2726)
+    (:md/sha256 "8389e577259f4b30d65eeedae07a865ae443d2b25caf4037c15f71d1e1eaeaa5"))
+
+  (instance :gov/DocumentationArtifact :md/doc-82
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-GUEST-ADVANCE-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2282)
+    (:md/sha256 "fa6b5c8ba5ca02e1ead2fceb7b30bd0c9c6b5f3622d6597300b9be943ecc7073"))
+
+  (instance :gov/DocumentationArtifact :md/doc-83
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-GUEST-DENY-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2136)
+    (:md/sha256 "319030a02d0feb1410399d3e29defb9ff47bc449e9127cc9c534e89268a3de97"))
+
+  (instance :gov/DocumentationArtifact :md/doc-84
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-GUEST-GIB-WRITE-REBOOT-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2829)
+    (:md/sha256 "6536393673967edb1d4c41eef89ddc5b073854f17d6ea7af6ebe44e33ae51da4"))
+
+  (instance :gov/DocumentationArtifact :md/doc-85
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-GUEST-SIGNED-AUTHORITY-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2727)
+    (:md/sha256 "27d54551db8d78b6605ff46c58fdc386ca5ed8c91a946943c18cd2491d6a07a1"))
+
+  (instance :gov/DocumentationArtifact :md/doc-86
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-GUEST-WRITE-REBOOT-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 3111)
+    (:md/sha256 "c09b0a7f0a1da751eb52b50fa84ab0a0ed7c9c8a33e39cc0249de5e30ee12f72"))
+
+  (instance :gov/DocumentationArtifact :md/doc-87
+    (:md/path "oracle/awai-174/LINKED-GOVERNED-STREAMED-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1941)
+    (:md/sha256 "3d2e43c85414b7db007cf768d298be1db851fd48dfa639104745f5f060910b02"))
+
+  (instance :gov/DocumentationArtifact :md/doc-88
+    (:md/path "oracle/awai-174/LINKED-PUBLISHED-FOREST-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2124)
+    (:md/sha256 "4800e5c0d26fe6b517176f551913cf816cba6b4a6e45f585cbacd42795af04b5"))
+
+  (instance :gov/DocumentationArtifact :md/doc-89
+    (:md/path "oracle/awai-174/LINKED-PUBLISHED-SINK-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1824)
+    (:md/sha256 "02bbadc3b565b04d15d1494c1e5e6fd928d5539f1e208d30110a856fcb87a9d2"))
+
+  (instance :gov/DocumentationArtifact :md/doc-90
+    (:md/path "oracle/awai-174/NONCE-EXISTING-MARKER-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1717)
+    (:md/sha256 "fe8ee45945073d132a5b936a9af42161b21d5ea9bc722492a60e65839240be86"))
+
+  (instance :gov/DocumentationArtifact :md/doc-91
+    (:md/path "oracle/awai-174/NONCE-FOREST-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 5721)
+    (:md/sha256 "fdfd69b7d38cf7c864a4b7c786cd08a682b2aeb571055426bffec9619d96f93f"))
+
+  (instance :gov/DocumentationArtifact :md/doc-92
+    (:md/path "oracle/awai-174/NONCE-POST-CAS-CRASH-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2656)
+    (:md/sha256 "7b30d81c3b12d64f9b56f689d376d9ecfad5c57cbbcdfe4e7c8348792bdb0f82"))
+
+  (instance :gov/DocumentationArtifact :md/doc-93
+    (:md/path "oracle/awai-174/NONCE-PREPARE-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 1230)
+    (:md/sha256 "ce18c8be83b9c15e448c3e281020299f47fd2e17be63b3a9820062047c85a010"))
+
+  (instance :gov/DocumentationArtifact :md/doc-94
+    (:md/path "oracle/awai-174/PERSISTED-BASIS-ADMISSION.md")
+    (:md/role :doc)
+    (:md/bytes 2052)
+    (:md/sha256 "82bcf7efd111519fec270733eabcd2e566dc471ff836e5acbbb47ac6fdadf811"))
+
+  (instance :gov/DocumentationArtifact :md/doc-95
+    (:md/path "oracle/awai-174/PERSISTED-FRONTIER-ORDER-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3301)
+    (:md/sha256 "0d5d718f724c4ca2190ee6a0af3013d54b0e2ef5fc2a2874130723102a8af106"))
+
+  (instance :gov/DocumentationArtifact :md/doc-96
+    (:md/path "oracle/awai-174/PREPARED-RECEIPT-TX-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1924)
+    (:md/sha256 "0485bfb5a26e48c3e00398fbfa232ba0f3c7fa39941eb05600a8027dc9667802"))
+
+  (instance :gov/DocumentationArtifact :md/doc-97
+    (:md/path "oracle/awai-174/PUBLISHED-RECEIPT-SINK-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1652)
+    (:md/sha256 "6c6e89cdd7f323e8e7c0900fbc9ca3b114809224b45be031c76d375d2b5e21cd"))
+
+  (instance :gov/DocumentationArtifact :md/doc-98
+    (:md/path "oracle/awai-174/QUERY-ASYNC-COMPILED-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 1992)
+    (:md/sha256 "7797b3efb10103486b033095d77da9f6bcb966c2b97fe03e7d5c88e0fef89430"))
+
+  (instance :gov/DocumentationArtifact :md/doc-99
+    (:md/path "oracle/awai-174/QUERY-CYCLE-AND-FANOUT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3474)
+    (:md/sha256 "7fbd769afe0904835f042152f3e357bd5056efb79a0502d00277d47ddfc21cc6"))
+
+  (instance :gov/DocumentationArtifact :md/doc-100
+    (:md/path "oracle/awai-174/QUERY-RESULT-LIMIT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3016)
+    (:md/sha256 "0f34e3d2801357611edb80d0a2976fefd788f8f843fd22f3a55729aec29b07ff"))
+
+  (instance :gov/DocumentationArtifact :md/doc-101
+    (:md/path "oracle/awai-174/README-published-registry-gib-20261115.md")
+    (:md/role :doc)
+    (:md/bytes 2080)
+    (:md/sha256 "57618778132b019919ec489d972c04fca788d3b74f47c627ef83c590472931b0"))
+
+  (instance :gov/DocumentationArtifact :md/doc-102
+    (:md/path "oracle/awai-174/README.md")
+    (:md/role :readme)
+    (:md/bytes 2886)
+    (:md/sha256 "76b48509ed667e82a225e2e40c72d154f9a4f2d723439d27404fd71b9cecd3dd"))
+
+  (instance :gov/DocumentationArtifact :md/doc-103
+    (:md/path "oracle/awai-174/SIGNED-BASIS-ENGINE-CHECKPOINT.md")
+    (:md/role :doc)
+    (:md/bytes 1744)
+    (:md/sha256 "89fa47a4b374a786a87fe78957a243eb31071008ec461d84a9298f2b04b78541"))
+
+  (instance :gov/DocumentationArtifact :md/doc-104
+    (:md/path "oracle/awai-174/SIGNED-BASIS-REGISTRY-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 7241)
+    (:md/sha256 "2549f022eb49b7fb0ad729629a544f956b71901a3ac261c025220885865c687d"))
+
+  (instance :gov/DocumentationArtifact :md/doc-105
+    (:md/path "oracle/awai-174/SIGNED-BASIS-VERIFIER.md")
+    (:md/role :doc)
+    (:md/bytes 2134)
+    (:md/sha256 "7903ab7a74d4ab89dd2e23b97a10c377dcf0479db87268805cfed23270fd3ccc"))
+
+  (instance :gov/DocumentationArtifact :md/doc-106
+    (:md/path "oracle/awai-174/SIGNED-POLICY-FOREST-MULTI-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3374)
+    (:md/sha256 "580524147fd93798223428b46aa81003acdf01f57e1aa16ea1939782150117c3"))
+
+  (instance :gov/DocumentationArtifact :md/doc-107
+    (:md/path "oracle/awai-174/SIGNED-POLICY-MULTI-RECEIPT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 4039)
+    (:md/sha256 "b9f596919ee47d29449bd4f01b9c8f991f9591d05af0c55a34aab99bbe9b6ff7"))
+
+  (instance :gov/DocumentationArtifact :md/doc-108
+    (:md/path "oracle/awai-174/SIGNED-POLICY-PORTS-GUEST-REBOOT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3419)
+    (:md/sha256 "29fcef67f7f38dbc8fd23ecd6c947591f9a4f4a3b1379e54240400a2431ab4d6"))
+
+  (instance :gov/DocumentationArtifact :md/doc-109
+    (:md/path "oracle/awai-174/SIGNED-POLICY-PORTS-RECEIPT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3521)
+    (:md/sha256 "ee86e52f8481c31f3d07f76d48ca53c2acd94f39ec535aceafbbe45ce625f44c"))
+
+  (instance :gov/DocumentationArtifact :md/doc-110
+    (:md/path "oracle/awai-174/SIGNED-POLICY-RECEIPT-GUEST-REBOOT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 4071)
+    (:md/sha256 "9c2c3c73e76d7be4bcc7f20c91632b46a00d84dac3412c42c0141700e58a1770"))
+
+  (instance :gov/DocumentationArtifact :md/doc-111
+    (:md/path "oracle/awai-174/SIGNED-POLICY-SCOPED-RECEIPT-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 3598)
+    (:md/sha256 "843a222ca808545f5debc19e7c54a6f33688ec59fff629f66919a1433139ffcb"))
+
+  (instance :gov/DocumentationArtifact :md/doc-112
+    (:md/path "oracle/awai-174/WORKER-STAGED-SUITE-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2736)
+    (:md/sha256 "7b4c155858a22778f6b9ca5e850b6d3f8c84e3e63b53b7af60866644ee177ce1"))
+
+  (instance :gov/DocumentationArtifact :md/doc-113
+    (:md/path "oracle/awai-174/frontier-store-evidence.md")
+    (:md/role :doc)
+    (:md/bytes 1923)
+    (:md/sha256 "d21cb55e051969269dd11a17deb8d321ffcd1f36ec448053ace1de3e06c70403"))
+
+  (instance :gov/DocumentationArtifact :md/doc-114
+    (:md/path "oracle/awai-174/signed-basis-order-20261114.md")
+    (:md/role :doc)
+    (:md/bytes 2112)
+    (:md/sha256 "27192cd730fe939c35c2242fc3c4a38b0a0a39205fd4db47ee7939d79299d7dd"))
+
+)
