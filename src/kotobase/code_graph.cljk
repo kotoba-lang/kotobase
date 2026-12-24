@@ -23,6 +23,29 @@
     (throw (ex-info (name problem) (assoc data :problem problem))))
   value)
 
+(def ^:private other-cid
+  "A well-formed CID (raw, sha2-256) that no admitted block has: its digest is
+  32 zero bytes. Only ever handed to a verifier that has to refuse it."
+  "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+(defn- block-verified?
+  "Does VERIFY accept CID for BLOCK, and only that CID? A host verifier that
+  cannot say no -- it catches its own error and answers true, or is a stub --
+  would admit any block under any name. So the same block is also offered under
+  OTHER-CID, and a verifier that accepts it is refused by name. Throwing is a
+  refusal too.
+
+  This finds a broken verifier. It does not defend against a hostile host,
+  which owns the store and can write to it without this namespace."
+  [verify cid block]
+  (let [accepted? (boolean (verify cid block))]
+    (when (and accepted?
+               (try (boolean (verify other-cid block))
+                    (catch #?(:clj Exception :cljs :default) _ false)))
+      (throw (ex-info (name :code/verifier-accepts-any-cid)
+                      {:problem :code/verifier-accepts-any-cid :cid cid})))
+    accepted?))
+
 (defn definition-record
   "Portable storage record from a semantic compiler result. BLOCK remains the
   authoritative hashed value; the other fields are its verified query
@@ -62,7 +85,7 @@
   [s verify {:keys [cid block] :as record}]
   (require-value string? cid :code/type-cid-required {})
   (require-value some? block :code/type-block-required {:cid cid})
-  (require-value true? (boolean (verify cid block)) :code/type-cid-mismatch {:cid cid})
+  (require-value true? (block-verified? verify cid block) :code/type-cid-mismatch {:cid cid})
   (if-let [existing (store/-get s types cid)]
     (do (require-value #(= existing %) record :code/type-cid-record-conflict {:cid cid})
         existing)
@@ -84,7 +107,7 @@
                            :code/invalid-cid {})
         block (:code.definition/block record)]
     (require-value some? block :code/block-required {:cid cid})
-    (require-value true? (boolean (verify cid block))
+    (require-value true? (block-verified? verify cid block)
                    :code/cid-mismatch {:cid cid})
     (when-let [type-cid (:code.definition/type-cid record)]
       (require-value some? (get-type s type-cid)
@@ -211,7 +234,7 @@
   (require-value vector? input-cids :cache/inputs-required {:cid cid})
   (require-value #(every? string? %) input-cids :cache/inputs-invalid {:cid cid})
   (dependency-closure s code-root-cid)
-  (require-value true? (boolean (verify cid block)) :cache/cid-mismatch {:cid cid})
+  (require-value true? (block-verified? verify cid block) :cache/cid-mismatch {:cid cid})
   (store/-put s analysis-cache cid record))
 
 (defn cache-get [s cache-cid]
@@ -222,7 +245,7 @@
   and bound definitions must exist. VERIFY owns CID recomputation."
   [s verify {:keys [cid block parents bindings] :as commit}]
   (require-value string? cid :namespace/cid-required {})
-  (require-value true? (boolean (verify cid block)) :namespace/cid-mismatch {:cid cid})
+  (require-value true? (block-verified? verify cid block) :namespace/cid-mismatch {:cid cid})
   (require-value map? bindings :namespace/bindings-required {:cid cid})
   (doseq [parent parents]
     (require-value some? (store/-get s namespace-commits parent)
@@ -303,7 +326,7 @@
                  {:cid from-cid})
   (require-value some? (get-definition s to-cid) :migration/to-missing
                  {:cid to-cid})
-  (require-value true? (boolean (verify cid block)) :migration/cid-mismatch
+  (require-value true? (block-verified? verify cid block) :migration/cid-mismatch
                  {:cid cid})
   (require-value true? (boolean (authorize migration))
                  :migration/authority-denied {:authority-cid authority-cid})
@@ -352,7 +375,7 @@
            [package-lock-cid :execution/package-lock-required]
            [policy-cid :execution/policy-required]]]
     (require-value string? value problem {}))
-  (require-value true? (boolean (verify cid block)) :execution/cid-mismatch {:cid cid})
+  (require-value true? (block-verified? verify cid block) :execution/cid-mismatch {:cid cid})
   (let [required (transitive-effects s code-root-cid)
         granted (set granted-effects)
         missing (set (remove granted required))
