@@ -276,3 +276,24 @@
     (is (empty? (code/retention-roots s)))
     (is (= [:pin :revoke]
            (mapv :op (store/-read s code/retention-stream 0))))))
+
+(deftest a-verifier-that-cannot-refuse-is-refused
+  (let [problem (fn [verify f]
+                  (let [s (local/local-store)]
+                    [(:problem (ex-data (try (f s verify)
+                                             (catch kerror/ExceptionInfo e e))))
+                     (count (store/-list s code/definitions))
+                     (count (store/-list s code/types))]))
+        put-def #(code/put-definition! %1 %2 {:cid "claimed" :block {:cid "actual"}})
+        put-type #(code/put-type! %1 %2 {:cid "claimed" :block {:cid "actual"}})
+        ;; the bug the check exists for: an error caught and answered with true
+        swallows (fn [_ block] (try (throw (ex-info "hash" {:block block}))
+                                    (catch kerror/ExceptionInfo _ true)))]
+    (doseq [verify [(constantly true) swallows]
+            put [put-def put-type]]
+      (is (= [:code/verifier-accepts-any-cid 0 0] (problem verify put))))
+    (testing "a verifier that throws on the other CID has refused it"
+      (is (= [nil 1 0]
+             (problem (fn [cid block]
+                        (or (= cid (:cid block)) (throw (ex-info "mismatch" {}))))
+                      #(code/put-definition! %1 %2 (record "cid-ok" [] []))))))))
